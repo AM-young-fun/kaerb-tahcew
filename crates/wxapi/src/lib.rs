@@ -1178,7 +1178,7 @@ pub async fn main() -> Result<()> {
 
 /// Read-only proof that the account works, printed once after login. Sends
 /// nothing, so it is safe to run before touching a contact.
-async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &AccountStore) {
+pub async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &AccountStore) {
     println!("-- 只读自检 / read-only self check --");
     match hydrate_contacts(client).await {
         Ok(contacts) => {
@@ -1241,7 +1241,7 @@ async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &Acc
 /// chunking and the `/uploadv3` reply; a synthesised tone goes through the SILK
 /// encoder. Only `uploadmsgimg` (the actual message) is left unproven, so the
 /// first real image is not also the first test of the CDN.
-async fn media_self_check(client: &Client) {
+pub async fn media_self_check(client: &Client) {
     println!("-- CDN 上传自检（不发消息）/ CDN self check, sends nothing --");
     let Some(own) = client.account().map(|a| a.own_username) else {
         println!("  未登录，跳过 / not logged in");
@@ -1278,7 +1278,7 @@ async fn media_self_check(client: &Client) {
 /// Run the ordered walkthrough automatically once logged in: read-only self
 /// check, then exactly one text to `contact`, then optionally one image.
 /// Nothing else is touched, so a group is never reached by surprise.
-async fn verify(
+pub async fn verify(
     client: &Client,
     state: &Arc<Mutex<LocalState>>,
     store: &AccountStore,

@@ -193,6 +193,40 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     // the second challenge is independent of the logged-in account
     assert_eq!(app.client.hosts().0, "127.0.0.1");
 
+    // nothing is subscribed to the request body yet: run the read-only self
+    // check and the one-text verify, which is what a real scan triggers
+    let before = mock.state.lock().unwrap().sent_text.len();
+    wxapi::self_check(&app.client, &app.state, &app.store).await;
+    {
+        let state = app.state.lock().unwrap();
+        assert_eq!(state.contacts.len(), 1, "the self check should fetch contacts");
+        assert!(!state.cursor.is_empty(), "and advance the cursor");
+    }
+    assert_eq!(
+        mock.state.lock().unwrap().sent_text.len(),
+        before,
+        "the self check sends nothing"
+    );
+
+    // the CDN half, which must actually reach the CDN carrier
+    let uploads = mock.state.lock().unwrap().cdn_uploads;
+    wxapi::media_self_check(&app.client).await;
+    assert!(
+        mock.state.lock().unwrap().cdn_uploads > uploads,
+        "the CDN probe should upload"
+    );
+    assert_eq!(mock.state.lock().unwrap().sent_text.len(), before);
+
+    // and verify, which sends exactly one text to the named contact
+    wxapi::verify(&app.client, &app.state, &app.store, "Mock Friend", None).await;
+    let sent = mock.state.lock().unwrap().sent_text.clone();
+    assert_eq!(sent.len(), before + 1, "verify sends exactly one text");
+    assert!(sent.last().unwrap().contains("客户端已连通"));
+
+    // an unknown name is reported, and sends nothing further
+    wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None).await;
+    assert_eq!(mock.state.lock().unwrap().sent_text.len(), sent.len());
+
     serving.abort();
     serving_cdn.abort();
     Ok(())
