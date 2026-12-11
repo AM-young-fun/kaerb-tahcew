@@ -191,6 +191,30 @@ pub fn base_code(fields: &[Field]) -> Result<i32> {
     }
 }
 
+/// Read a length-delimited string in either wrapper the service uses.
+///
+/// `Buffer` is `{1: length, 2: bytes}`; `SKString` is `{1: text}`. They are easy
+/// to confuse - a live LAN token turned out to be the second while the code
+/// assumed the first, which returned the wrapper bytes glued to the token. The
+/// two are distinguishable by field 1's wire type, so both can be accepted where
+/// a field is known to be a string and the shape is not pinned down.
+pub fn stringish(input: &[u8]) -> Result<Vec<u8>> {
+    let fields = decode(input)?;
+    match optional(&fields, 1)? {
+        Some(Value::Bytes(raw)) => Ok(raw.to_vec()),
+        Some(Value::Varint(length)) => {
+            let raw = optional_data(&fields, 2)?.unwrap_or_default();
+            ensure!(
+                *length == raw.len() as u64,
+                "string wrapper length mismatch"
+            );
+            Ok(raw.to_vec())
+        }
+        Some(other) => bail!("string wrapper has an unexpected shape: {other:?}"),
+        None => bail!("empty string wrapper"),
+    }
+}
+
 /// Read `{2: BaseResponse}` — the second reply slot used by some CGIs.
 pub fn secondary_code(fields: &[Field]) -> Result<i32> {
     let base = decode(data(fields, 2)?)?;
