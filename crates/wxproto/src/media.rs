@@ -14,7 +14,7 @@
 use crate::client::Client;
 use crate::crypto::{aes_128_ecb_encrypt, cbc_encrypt, md5, random};
 use crate::protobuf as p;
-use crate::wire::{base_request, unix_time};
+use crate::wire::{self, base_request, unix_time};
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -712,6 +712,78 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
         message_type: 3,
         server_message_id: Some(server_message_id.to_string()),
         uploaded_bytes: plain_len,
+        file_id,
+    })
+}
+
+/// A file attachment: one CDN object with `filetype` 5, then the `appmsg` descriptor.
+///
+/// Files above the descriptor bound need a reservation first; this covers the smaller
+/// form, which is what a "send me that log" almost always is. A file has no thumbnail
+/// and no mid-size variant, so the object goes up on its own.
+pub async fn send_file(
+    client: &Client,
+    destination: &str,
+    path: &Path,
+) -> Result<MediaOutcome> {
+    let state = client.require_account()?;
+    let name = file_name(path);
+    let plain = read(path)?;
+    let extension = std::path::Path::new(&name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_string();
+    let config = cdn_config(client).await?;
+    let aes_key = random::<16>()?;
+    let object = Object::prepare(&plain, aes_key)?;
+    let request = UploadRequest {
+        config: &config,
+        destination,
+        device_type: &state.device.device_type,
+        client_version: state.device.client_version,
+        local_name: &name,
+    };
+    let file_id = upload_object(&request, &object, 5, None, None).await?;
+
+    let client_id = crate::crypto::random::<4>()
+        .map(u32::from_le_bytes)?
+        .max(1024);
+    let created_at = unix_time()?;
+    let aes_key_hex = hex::encode(aes_key);
+    let file_md5 = hex::encode(md5(&object.plaintext));
+    let xml = wire::file_appmsg_xml(
+        &name,
+        object.plaintext_len as u64,
+        &extension,
+        &file_md5,
+        &file_id,
+        &aes_key_hex,
+    );
+    let body = wire::send_file_request(
+        &state,
+        destination,
+        client_id,
+        created_at,
+        &xml,
+        &file_md5,
+        false,
+    )?;
+    let reply = client
+        .rpc(222, "/cgi-bin/micromsg-bin/sendappmsg", &body)
+        .await?;
+    let receipt = wire::decode_send_file(&reply, destination, client_id)?;
+    ensure!(
+        receipt.accepted,
+        "sendappmsg refused (code {:?}, id {:?})",
+        receipt.server_message_id,
+        receipt.client_id_ok
+    );
+    Ok(MediaOutcome {
+        accepted: true,
+        message_type: 49,
+        server_message_id: receipt.server_message_id,
+        uploaded_bytes: object.plaintext_len,
         file_id,
     })
 }

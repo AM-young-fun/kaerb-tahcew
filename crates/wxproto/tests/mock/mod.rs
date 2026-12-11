@@ -682,6 +682,20 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
             };
             let reply_plain = match cgi {
                 138 => sync_reply(mock)?,
+                // sendappmsg: the reply is an acceptance only with a non-zero id,
+                // and it echoes the destination and the client id
+                222 => {
+                    let f = p::decode(&body)?;
+                    let client_id = p::scalar(&f, 10)?;
+                    let app = p::decode(p::data(&f, 2)?)?;
+                    let destination = String::from_utf8(p::data(&app, 4)?.to_vec())?;
+                    p::message(&[
+                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+                        p::bytes(3, destination.as_bytes()),
+                        p::uint(9, 6_600_000),
+                        p::bytes(10, client_id.to_string().as_bytes()),
+                    ])?
+                }
                 522 => send_reply(&body, mock)?,
                 851 => init_contact_reply()?,
                 182 => contact_reply(&body)?,

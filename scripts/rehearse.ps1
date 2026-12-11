@@ -141,6 +141,20 @@ try {
     $roster = "error: " + $_.Exception.Message
 }
 
+# A file attachment: a fourth media kind on its own CGI.
+$fileReceipt = ""
+try {
+    Set-Content -Path (Join-Path $dir "note.txt") -Value "a rehearsal file" -Encoding ascii
+    $fileAnswer = Invoke-RestMethod -Method Post "http://127.0.0.1:8767/api/send/file" `
+        -ContentType "application/json" `
+        -Body ('{"to":"wxid_mock_friend","path":"' + (Join-Path $dir "note.txt").Replace("\", "\\") + '"}')
+    $fileReceipt = $fileAnswer | ConvertTo-Json -Depth 6 -Compress
+} catch {
+    $fileReceipt = "error: " + $_.Exception.Message
+}
+
+Write-Host ("file receipt: " + $fileReceipt)
+
 Stop-Process -Id $fileServer.Id -Force -ErrorAction SilentlyContinue
 
 Stop-Process -Id $wxapi.Id -Force -ErrorAction SilentlyContinue
@@ -244,13 +258,14 @@ $checks = @{
     "an image sent by url was accepted" = '"accepted":true'
     "a group text was accepted" = '"to":"2222@chatroom"'
     "a group image was accepted" = '"accepted":true'
+    "a file was accepted" = "note.txt"
     "the group roster came back" = '"member_count"'
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
 $before = Get-Content (Join-Path $dir "before.out") -Raw
 $beforeErr = Get-Content (Join-Path $dir "before.err") -Raw
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$groupImage`n$roster`n$before`n$beforeErr`n$resumeLine`n$logoutLine`n$fourth"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$groupImage`n$roster`n$before`n$beforeErr`n$resumeLine`n$logoutLine`n$fourth`n$fileReceipt"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

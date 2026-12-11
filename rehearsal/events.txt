@@ -2,7 +2,7 @@ HTTP/1.1 200 OK
 content-type: text/event-stream
 cache-control: no-cache
 transfer-encoding: chunked
-date: Fri, 11 Dec 2026 10:37:56 GMT
+date: Fri, 11 Dec 2026 10:57:53 GMT
 
 31
 event: ready
@@ -11,6 +11,6 @@ data: {"logged_in":true,"ok":true}
 
 C8
 event: message
-data: {"at":1700000100,"from":"wxid_mock_peer","message_type":1,"outgoing":false,"peer":"wxid_mock_peer","text":"[wxapi] 原生协议客户端已连通 (1796985473)","type":"message"}
+data: {"at":1700000100,"from":"wxid_mock_peer","message_type":1,"outgoing":false,"peer":"wxid_mock_peer","text":"[wxapi] 原生协议客户端已连通 (1796986670)","type":"message"}
 
 

@@ -1223,6 +1223,26 @@ pub async fn send_video(
     })))
 }
 
+/// Send a file attachment: any file, up to the descriptor bound without a reservation.
+pub async fn send_file(
+    State(app): State<App>,
+    Json(body): Json<MediaBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let to = resolve(&app, &body.to)?;
+    let (path, temporary) = media_source(&app, &body).await?;
+    let outcome = media::send_file(&app.client, &to, path.as_path())
+        .await
+        .map_err(err);
+    if temporary {
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(Json(json!({
+        "to": to,
+        "result": outcome?,
+        "source": path.display().to_string(),
+    })))
+}
+
 pub async fn send_voice(
     State(app): State<App>,
     Json(body): Json<MediaBody>,
@@ -1630,6 +1650,7 @@ pub fn router(app: App) -> Router {
         .route("/api/send/image", post(send_image))
         .route("/api/send/video", post(send_video))
         .route("/api/send/voice", post(send_voice))
+        .route("/api/send/file", post(send_file))
         .route("/api/probe/image", post(probe_image))
         .route("/api/logout", post(logout))
         .route("/api/events", get(events))

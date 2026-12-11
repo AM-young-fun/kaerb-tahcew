@@ -1,13 +1,13 @@
 [mmtls] ClientHello sent (226 bytes)
 [mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
 [mmtls] handshake keys derived
-[mmtls] signature record opened, sig=70 bytes
+[mmtls] signature record opened, sig=72 bytes
 [mmtls] server signature verified
 [mmtls] 1 ticket(s)
 [mmtls] finished record opened
 [mmtls] application NOOP opened
 保存的会话已失效（shortlink response has no header terminator），尝试自动续期 / stale, trying secautoauth
-[renew] reply 200 bytes, head [0a, 02, 08, 00, 10, 01, 1a, ad, 01, 08, f8, ac, d1, 91, 01, 12, 42, 08, c9, 05, 12, 3d, 08, 39, 12, 39, 04, 4c, 6d, 0a, 63, 12]
+[renew] reply 200 bytes, head [0a, 02, 08, 00, 10, 01, 1a, ad, 01, 08, f8, ac, d1, 91, 01, 12, 42, 08, c9, 05, 12, 3d, 08, 39, 12, 39, 04, c0, b3, 9c, 0e, 17]
 uploaded 1/1 chunks
 uploaded 1/1 chunks
 sync: shortlink response has no header terminator（连续第 1 次失败）
