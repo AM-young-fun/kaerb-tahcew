@@ -40,7 +40,7 @@ mock: answering cgi 518 path /cgi-bin/micromsg-bin/heartbeat
 mock: answering cgi 379 path /cgi-bin/micromsg-bin/getcdndns
 mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
 mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
-mock: authenticated length mismatch
+mock: cbc unpad failed
 mock: answering cgi 763 path /cgi-bin/micromsg-bin/secautoauth
 mock: prelogin cgi 763
 mock: answering cgi 8674 path /cgi-bin/micromsg-bin/contactsync

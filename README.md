@@ -5,6 +5,27 @@ No injected DLL, no Windows API, no UI automation, no Electron helper, no
 OpenSSL, no official binary shipped alongside: just a Rust process that speaks
 the wire protocol, so it runs on Linux.
 
+## Finish it in three steps
+
+The binary is built and running; the only missing piece is a phone.
+
+```powershell
+scripts\run.ps1                 # build if needed, then print the QR and wait
+# scan the QR from .wxapi\login-qr.png, or open http://127.0.0.1:8765/api/qr
+# tap confirm on the phone - the console then does the rest by itself
+```
+
+After the scan the process runs a read-only self check and then sends exactly four
+messages to 张三 (text, image, video, voice), printing a receipt for each and
+finally confirming the conversation carries them. Nothing else is touched, so no
+group is reached by surprise; `/api/status` shows how far the phone got.
+
+Nothing needs a phone to be *proved*, either: `scripts\rehearse.ps1` drives a real
+release binary against the offline mock and checks seventeen steps - challenge,
+approval, exchange, self check, four sends by path, one by url, a group text and
+its roster, the round trip, a restart that keeps the challenge, a restart that
+reuses the session, a stale session that renews, and the event stream.
+
 ```text
 $ wxapi --state-dir ./state --port 8765
   <QR + login link printed in the console>
@@ -128,7 +149,8 @@ scriptsuild.ps1               # just build (stops a running server first)
 
 scripts\rehearse.ps1 runs the whole walkthrough against the offline mock, with no
 phone and no real challenge: it binds the mock on 127.0.0.1:80/:443, points the
-binary at it, and checks every step printed.
+binary at it, and checks seventeen steps including two restarts and the event
+stream.
 
 scripts\run.ps1 -h-style options are in the file header. On Linux the scripts
 are unnecessary.

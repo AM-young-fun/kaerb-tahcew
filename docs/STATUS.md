@@ -160,6 +160,9 @@ credential exchange, the read-only self check, all four sends with their receipt
 and the round trip. It needs no phone and spends no real challenge, so the
 walkthrough can be proven at any time.
 
-It also happened to exercise two things on the way: the mock refuses the second
-credential call, so the in-place exchange retry had to save the login, and the
-group catalog added its group to the contact list.
+The seventeen checks: challenge, approval, credential exchange (the mock refuses
+the second call, so the in-place retry is what saves it), the read-only self check,
+four sends by path, one send by url from a local HTTP source, a group text and its
+roster, the round trip, a restart that keeps the same challenge, a restart that
+reuses the saved session with no scan, a third that forces a stale session and
+renews it, and the SSE ready plus message events.
