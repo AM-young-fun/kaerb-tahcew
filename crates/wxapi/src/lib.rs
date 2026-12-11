@@ -1733,6 +1733,18 @@ fn synthesized_image(path: &std::path::Path) -> Result<()> {
 /// Video is the one payload that cannot be synthesised here - a real mp4 is
 /// needed for the phone to play it - and the account already has some cached
 /// ones from the official client, so the smallest is used.
+/// A path a human can recognise: the home prefix folded to `~`, because the cached
+/// file name on its own is a hash and the user cannot tell which video went out.
+fn short_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        if let Some(rest) = text.strip_prefix(&home) {
+            return format!("~{}", rest);
+        }
+    }
+    text
+}
+
 fn find_sample_video() -> Option<std::path::PathBuf> {
     let mut best: Option<(u64, std::path::PathBuf)> = None;
     let mut roots = Vec::new();
@@ -1922,7 +1934,7 @@ pub async fn verify(
                         "视频已发送并确认 / video accepted: id={:?} {seconds}s {} 字节（取自 {}）",
                         outcome.server_message_id,
                         outcome.uploaded_bytes,
-                        source.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                        short_path(&source)
                     ),
                     Ok(outcome) => println!("!! 视频被拒 / video rejected: {outcome:?}"),
                     Err(e) => println!("!! 视频发送失败 / video failed: {e:#}"),
