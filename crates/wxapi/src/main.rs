@@ -565,29 +565,51 @@ trait Pipe: Sized {
 }
 impl<T> Pipe for T {}
 
-async fn refresh_contacts(app: &App) -> Result<(), (StatusCode, String)> {
-    let identities = app
-        .client
-        .contact_identities(64)
-        .await
-        .map_err(err)?;
+fn to_stored(record: wxproto::wire::Contact) -> StoredContact {
+    StoredContact {
+        username: record.username,
+        nickname: record.nickname,
+        remark: record.remark,
+        is_group: record.is_group,
+    }
+}
+
+/// Fetch the address book.
+///
+/// The `contactsync` stream is tried first: a handful of pages, versus one
+/// `getcontact` call per two identities - on a real address book that is
+/// hundreds of tiny requests against an account shared with the official
+/// client. The per-identity walk stays as a fallback in case it comes back
+/// empty.
+async fn hydrate_contacts(client: &Client) -> anyhow::Result<Vec<StoredContact>> {
+    match client.sync_contacts(64).await {
+        Ok(contacts) if !contacts.is_empty() => {
+            println!("通讯录：contactsync 一次拿到 {} 条", contacts.len());
+            return Ok(contacts.into_iter().map(to_stored).collect());
+        }
+        Ok(_) => eprintln!("contactsync 返回空，回退到 initcontact 遍历"),
+        Err(e) => eprintln!("contactsync 失败（{e:#}），回退到 initcontact 遍历"),
+    }
+    let identities = client.contact_identities(64).await?;
     let mut contacts = Vec::new();
-    for chunk in identities.chunks(2) {
-        let users = chunk.to_vec();
-        match app.client.lookup_contacts(&users).await {
-            Ok(records) => {
-                for record in records {
-                    contacts.push(StoredContact {
-                        username: record.username,
-                        nickname: record.nickname,
-                        remark: record.remark,
-                        is_group: record.is_group,
-                    });
-                }
-            }
-            Err(e) => eprintln!("lookup {users:?}: {e}"),
+    let total = identities.len();
+    for (index, chunk) in identities.chunks(2).enumerate() {
+        if index > 0 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        if index % 50 == 0 && index > 0 {
+            println!("  通讯录 {}/{} …", index * 2, total);
+        }
+        match client.lookup_contacts(chunk).await {
+            Ok(records) => contacts.extend(records.into_iter().map(to_stored)),
+            Err(e) => eprintln!("lookup: {e}"),
         }
     }
+    Ok(contacts)
+}
+
+async fn refresh_contacts(app: &App) -> Result<(), (StatusCode, String)> {
+    let contacts = hydrate_contacts(&app.client).await.map_err(err)?;
     let mut state = app.state.lock().unwrap();
     state.contacts = contacts;
     state.persist(&app.store);
@@ -997,32 +1019,8 @@ async fn main() -> Result<()> {
 /// nothing, so it is safe to run before touching a contact.
 async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &AccountStore) {
     println!("-- 只读自检 / read-only self check --");
-    match client.contact_identities(64).await {
-        Ok(identities) => {
-            println!("通讯录身份: {} 个", identities.len());
-            // `getcontact` takes at most two identities per call, so a large
-            // address book is hundreds of tiny requests. Pace them slightly:
-            // this account is shared with the official client.
-            let mut contacts = Vec::new();
-            let total = identities.len();
-            for (index, chunk) in identities.chunks(2).enumerate() {
-                if index > 0 {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                }
-                if index % 50 == 0 && index > 0 {
-                    println!("  通讯录 {}/{} …", index * 2, total);
-                }
-                if let Ok(records) = client.lookup_contacts(chunk).await {
-                    for record in records {
-                        contacts.push(wxproto::media::StoredContact {
-                            username: record.username,
-                            nickname: record.nickname,
-                            remark: record.remark,
-                            is_group: record.is_group,
-                        });
-                    }
-                }
-            }
+    match hydrate_contacts(client).await {
+        Ok(contacts) => {
             println!("联系人明细: {} 个", contacts.len());
             let hit = contacts
                 .iter()
