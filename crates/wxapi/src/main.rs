@@ -1115,12 +1115,38 @@ async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &Acc
         Err(e) => eprintln!("通讯录自检失败 / contacts: {e:#}"),
     }
     let cursor = state.lock().unwrap().cursor.clone();
-    match client.sync_all(&cursor, 8).await {
-        Ok((messages, cursor)) => {
-            println!("同步消息: {} 条", messages.len());
+    match client.sync(&cursor).await {
+        Ok(batch) => {
+            // The command-id histogram is the fastest way to tell whether the
+            // server is answering a sync at all, and which kinds of command it
+            // sends: 5 is AddMsg, 2/4 are contact changes, 51 read controls.
+            let mut histogram: std::collections::BTreeMap<i32, usize> =
+                std::collections::BTreeMap::new();
+            for command in &batch.commands {
+                *histogram.entry(command.id).or_insert(0) += 1;
+            }
+            println!(
+                "同步自检: {} 条命令, cursor {} -> {} 字节, continuation={}, 命令号分布 {:?}",
+                batch.commands.len(),
+                cursor.len(),
+                batch.cursor.len(),
+                batch.continuation,
+                histogram
+            );
+            let own = state.lock().unwrap().own_username.clone();
+            let mut messages = Vec::new();
+            for command in &batch.commands {
+                if command.id == 5 {
+                    if let Ok(message) = wxproto::wire::decode_add_message(&command.payload, &own)
+                    {
+                        messages.push(message);
+                    }
+                }
+            }
+            println!("  其中可解析的聊天消息: {} 条", messages.len());
             let mut guard = state.lock().unwrap();
             guard.ingest(&messages);
-            guard.cursor = cursor;
+            guard.cursor = batch.cursor;
             guard.persist(store);
         }
         Err(e) => eprintln!("同步自检失败 / sync: {e:#}"),
