@@ -26,8 +26,11 @@ The QR is a file, so it does not matter that the console has scrolled:
 Scan it with WeChat. The device will show up as `Mia's MacBookPro` (or whatever
 `state\device-name.txt` holds) rather than `wxapi`.
 
-A challenge lives a few minutes; the server replaces it only when it expires, and
-keeps polling the last six, so a PNG up to ~18 minutes old still works.
+A challenge lives about **three minutes** and the service then answers -2007,
+so the file is replaced that often; polling the last six keeps detecting a scan
+on them, but it does not revive an expired code. **Read login-qr.png right
+before scanning.** /api/status reports challenge_age_seconds if you want to
+check.
 
 ## 2. What the console says, step by step
 

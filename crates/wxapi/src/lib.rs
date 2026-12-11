@@ -415,8 +415,10 @@ async fn run_qr_login(
         .load_qr()
         .filter(|qr| qr.age_seconds(now) < RESUME_LIMIT)
         .and_then(|qr| qr.attempt().ok());
+    let challenge_age;
     let mut attempt = match resumed {
         Some(attempt) => {
+            challenge_age = store.load_qr().map(|q| q.age_seconds(now)).unwrap_or(0);
             println!(
                 "恢复上一次的二维码（{} 秒前）/ resuming the previous challenge",
                 store.load_qr().map(|q| q.age_seconds(now)).unwrap_or(0)
@@ -424,6 +426,7 @@ async fn run_qr_login(
             attempt
         }
         None => {
+            challenge_age = 0;
             let attempt = client
                 .start_qr_login(&computer_name)
                 .await
@@ -434,7 +437,7 @@ async fn run_qr_login(
             attempt
         }
     };
-    show_qr(&attempt, app_qr, link_holder);
+    show_qr(&attempt, app_qr, link_holder, challenge_age);
 
     // Not a 15-minute attempt: the user may be asleep for hours, and nothing
     // here is expensive, so keep a scannable QR alive until it is used.
@@ -448,6 +451,7 @@ async fn run_qr_login(
     // dies without saying so. The PNG and the link file therefore stay put.
     let refresh_every = Duration::from_secs(900);
     let mut refreshed_at = std::time::Instant::now();
+    println!("提示：码约 3 分钟有效，失效会自动换新；扫码前重读一次 login-qr.png 最稳。");
     // A challenge lives only about three minutes and a replaced one stays
     // scannable for a while after that. Keep the recent ring pollable, at a
     // slower cadence, so scanning an image the user opened minutes ago still
@@ -479,7 +483,7 @@ async fn run_qr_login(
                     if ring.len() > RING {
                         ring.remove(0);
                     }
-                    show_qr(&attempt, app_qr, link_holder);
+                    show_qr(&attempt, app_qr, link_holder, 0);
                 }
                 Err(e) => eprintln!("re-request QR: {e:#}"),
             }
@@ -511,7 +515,7 @@ async fn run_qr_login(
                 if let Err(e) = store.save_qr(&wxproto::PendingQr::capture(&attempt, wire_time())) {
                     eprintln!("cannot persist the challenge: {e:#}");
                 }
-                show_qr(&attempt, app_qr, link_holder);
+                show_qr(&attempt, app_qr, link_holder, 0);
                 refreshed_at = std::time::Instant::now();
             }
             Err(e) => {
@@ -526,7 +530,7 @@ async fn run_qr_login(
                             {
                                 eprintln!("cannot persist the challenge: {e:#}");
                             }
-                            show_qr(&attempt, app_qr, link_holder);
+                            show_qr(&attempt, app_qr, link_holder, 0);
                             refreshed_at = std::time::Instant::now();
                         }
                         Err(e) => eprintln!("re-request QR: {e:#}"),
@@ -587,6 +591,8 @@ fn show_qr(
     attempt: &wxproto::client::LoginAttempt,
     app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
     link_holder: &Arc<Mutex<Option<String>>>,
+    // seconds since this challenge was issued; 0 for a brand-new one
+    age_seconds: u64,
 ) {
     if attempt.qr_png.is_empty() {
         // A resumed challenge carries no bytes: reuse the PNG written when it
@@ -607,7 +613,7 @@ fn show_qr(
             _ => eprintln!("(resumed challenge has no PNG on disk)"),
         }
         let link = attempt.login_link();
-        println!("登录链接 / login link: {link}");
+        println!("登录链接 / login link: {link}（签发 {age_seconds} 秒前）");
         let _ = std::fs::write(app_qr_dir().join("login-link.txt"), format!("{link}\n"));
         *link_holder.lock().unwrap() = Some(link);
         return;
@@ -623,7 +629,7 @@ fn show_qr(
         Err(e) => println!("(cannot render the QR here: {e})"),
     }
     let link = attempt.login_link();
-    println!("登录链接 / login link: {link}");
+    println!("登录链接 / login link: {link}（签发 {age_seconds} 秒前）");
     let _ = std::fs::write(app_qr_dir().join("login-link.txt"), format!("{link}\n"));
     *link_holder.lock().unwrap() = Some(link);
     let _ = std::fs::write(app_qr_dir().join("login-qr.png"), &attempt.qr_png);
@@ -682,6 +688,12 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "chats": state.chats.len(),
         "sync_cursor_bytes": state.cursor.len(),
         "login_link": app.login_link.lock().unwrap().clone(),
+        // The code is only good for about three minutes, so a caller can check
+        // freshness instead of guessing.
+        "challenge_age_seconds": app
+            .store
+            .load_qr()
+            .map(|qr| qr.age_seconds(wire_time())),
         "device_name": device_name(),
     }))
 }

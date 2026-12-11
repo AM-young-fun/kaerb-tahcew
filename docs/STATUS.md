@@ -101,3 +101,12 @@ exist to set up the Windows-gnu toolchain.
   original), so `cdnbigimgurl` is empty and `hdlength` 0.
 * Voice needs SILK input; a 16 kHz mono WAV is converted, anything else must
   already be SILK.
+
+## A code lives about three minutes
+
+The service expires a challenge within roughly three minutes and answers -2007,
+which is what the console's 登录码已失效（login poll returned -2007） line means.
+The file is replaced that often, the console announces each challenge with its
+age, and /api/status carries challenge_age_seconds. An older claim in the
+runbook (eighteen minutes) was wrong: the ring keeps polling old challenges, but
+it does not bring an expired one back.
