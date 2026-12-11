@@ -36,6 +36,7 @@ $patterns["unit tests"] = "test result: FAILED|panicked"
 $patterns["clippy"] = "^error"
 $patterns["rehearsal (wxapi, offline)"] = "FAIL  |some steps did not happen"
 $patterns["smoke (wxapid, offline)"] = "FAIL  |check\(s\) failed"
+$patterns["docs match the code"] = "FAIL  |documentation problem"
 if (-not $SkipLive) {
     $patterns["live probe: prelogin"]    = "panicked|unsupported"
     $patterns["live probe: cgi routing"] = "panicked|unsupported"
