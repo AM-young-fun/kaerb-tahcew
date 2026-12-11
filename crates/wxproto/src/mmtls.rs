@@ -883,6 +883,12 @@ pub fn validate_host(name: &str) -> bool {
 // tiny HTTP/1.1 client (plaintext, `Connection: close`)
 // ---------------------------------------------------------------------------
 
+/// POST, retrying **once** when the server closes without answering.
+///
+/// The real carrier does that occasionally (`sgshort.wechat.com` did it during a live
+/// verification, which cost the video and the voice send). An empty reply cannot have
+/// submitted anything, so a retry on a fresh connection is safe - unlike a retry after
+/// a partial answer, which is why only the empty case is retried.
 async fn http_post(
     host: &str,
     port: u16,
@@ -890,6 +896,27 @@ async fn http_post(
     body: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    match http_post_once(host, port, path, body, timeout).await? {
+        Some(raw) => Ok(raw),
+        None => {
+            eprintln!("{host}{path}: empty reply, retrying once");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            match http_post_once(host, port, path, body, timeout).await? {
+                Some(raw) => Ok(raw),
+                None => anyhow::bail!("shortlink response was empty twice from {host}"),
+            }
+        }
+    }
+}
+
+/// One attempt. `Ok(None)` means the connection was accepted and closed with no bytes.
+async fn http_post_once(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut stream = connect_host(host, port, timeout).await?;
     stream.set_nodelay(true).ok();
@@ -928,6 +955,13 @@ async fn http_post(
         }
     }
 
+    if raw.is_empty() {
+        eprintln!(
+            "shortlink {path}: empty reply ({} bytes sent, host {host})",
+            request.len()
+        );
+        return Ok(None);
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -946,7 +980,7 @@ async fn http_post(
         body.truncate(len);
     }
     ensure!(status == 200, "shortlink HTTP status {status}");
-    Ok(body)
+    Ok(Some(body))
 }
 
 fn header_value<'a>(headers_lowercase: &'a str, name: &str) -> Option<&'a str> {
@@ -975,6 +1009,39 @@ impl ZeroizeFill for Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn an_empty_reply_is_retried_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            // first connection: read the request, close without a single byte back
+            let (mut first, _) = listener.accept().await.unwrap();
+            let _ = first.read(&mut buf).await;
+            drop(first);
+            // second: answer properly
+            let (mut second, _) = listener.accept().await.unwrap();
+            let _ = second.read(&mut buf).await;
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                .await
+                .unwrap();
+            second.flush().await.unwrap();
+        });
+        let raw = http_post(
+            "127.0.0.1",
+            port,
+            "/x",
+            b"ping",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw, b"hi", "the retry used the second connection");
+        server.await.unwrap();
+    }
     use super::*;
 
     #[test]

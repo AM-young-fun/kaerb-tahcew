@@ -163,7 +163,7 @@ async fn offline_session_against_the_mock() -> Result<()> {
     let outcome = wxproto::media::send_voice(&client, PEER, &voice_path, 1_000).await?;
     assert!(outcome.accepted);
     assert_eq!(outcome.message_type, 34);
-    assert_eq!(outcome.server_message_id.as_deref(), Some("77000003"));
+    assert_eq!(outcome.server_message_id.as_deref(), Some("8275660292518663123"));
 
     serving.abort();
     serving_cdn.abort();

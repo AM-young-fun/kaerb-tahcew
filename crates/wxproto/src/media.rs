@@ -1028,7 +1028,7 @@ fn voice_range_request(
     start: usize,
     end: usize,
     final_range: bool,
-    message_id: u32,
+    message_id: u64,
 ) -> Result<Vec<u8>> {
     let mut fields = vec![
         p::bytes(1, state.own_username.as_bytes()),
@@ -1039,7 +1039,7 @@ fn voice_range_request(
     ];
     // Only ranges after the first carry it.
     if message_id != 0 {
-        fields.push(p::uint(6, u64::from(message_id)));
+        fields.push(p::uint(6, message_id));
     }
     fields.extend([
         p::uint(7, u64::from(duration_ms)),
@@ -1094,7 +1094,10 @@ pub async fn send_voice(
         .map(|start| (start, (start + VOICE_CHUNK).min(encoded.len())))
         .collect();
     let total = ranges.len();
-    let mut message_id: u32 = 0;
+    // Server message ids are u64 (a live text came back as 8275660292518663123),
+    // so narrowing them to u32 overflowed the moment a real reply arrived - the
+    // mock's small ids hid that until the first live voice note.
+    let mut message_id: u64 = 0;
     for (index, (start, end)) in ranges.into_iter().enumerate() {
         let final_range = index + 1 == total;
         let body = voice_range_request(
@@ -1127,7 +1130,7 @@ pub async fn send_voice(
             // every later range has to carry it at field 6 - otherwise a note
             // long enough to need two ranges uploads without an id. The id must
             // also never change once it appears.
-            let reported = u32::try_from(p::scalar(&f, 7)?)?;
+            let reported = p::scalar(&f, 7)?;
             if reported != 0 {
                 if message_id != 0 {
                     ensure!(
@@ -1141,7 +1144,7 @@ pub async fn send_voice(
         if final_range {
             let id = p::scalar(&f, 12)?;
             ensure!(id != 0, "final voice range has no message id");
-            message_id = u32::try_from(id)?;
+            message_id = id;
         }
     }
     Ok(MediaOutcome {
@@ -1303,7 +1306,7 @@ mod tests {
     #[test]
     fn voice_range_carries_the_id_only_on_later_ranges() {
         let state = crate::client::test_state();
-        let build = |start: usize, end: usize, final_range: bool, message_id: u32| {
+        let build = |start: usize, end: usize, final_range: bool, message_id: u64| {
             voice_range_request(
                 &state,
                 "peer@chatroom",

@@ -237,6 +237,39 @@ It now retries every five seconds, counting the failures in the message, and res
 the count on success. Verified against the same dead host: three retries in eighteen
 seconds, API answering throughout.
 
+## Verified against the real service (2026-12-11)
+
+A real account scanned the QR, the session resumed across restarts without a second
+scan, and the walkthrough ran on the live service. Server message ids as returned:
+
+| step | result |
+| --- | --- |
+| read-only self check | 17 contacts, heartbeat ok |
+| CDN self check (no message) | `uploaded: true` against the two real endpoints |
+| SILK encoder | 4230 bytes, `\x02#!SILK_V3` |
+| text | accepted, id `8275660292518663123`, `dest_ok` and `client_id_ok` both true |
+| image | accepted, id `4562132248780898053`, 128 206 bytes |
+| video | accepted, id `5955267111349540092`, 212 887 bytes |
+| voice | accepted, id `9058002224595933084`, 2889 bytes |
+
+Every message went to the one contact the brief allows, and nothing went to a group.
+
+### The two bugs the live run found, both now fixed
+
+**Message ids were narrowed to u32.** The voice path kept the server id in a `u32`
+and the first live reply overflowed it (`number too large to fit in target type`).
+Real ids are u64 - the live text was `8275660292518663123` - and the mock had always
+answered with a small number, so no rehearsal could have caught it. The whole voice
+path is `u64` now, and the mock answers with `8275660292518663123` so it stays
+covered.
+
+**The carrier sometimes closes without answering.** Twice during the live run a
+request came back as zero bytes (logged as `empty reply`, once from
+`sgshort.wechat.com`), which the client reported as `shortlink response has no header
+terminator` and gave up on. It now retries **once** on a fresh connection - and only
+for the empty case, because an empty reply cannot have submitted anything, while a
+retry after a partial answer could duplicate a message.
+
 ## What a mistake looks like
 
 Checked live, because a bare status code is not an error message. Every one of these

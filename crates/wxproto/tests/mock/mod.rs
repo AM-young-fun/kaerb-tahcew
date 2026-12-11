@@ -1114,6 +1114,9 @@ fn media_ack(request: &[u8], id_field: u32) -> Result<Vec<u8>> {
 
 /// The reply for one `uploadvoice` range. Its return code lives in field 10, and
 /// the final range carries the message id in field 12.
+/// A server message id the size of the real ones.
+const VOICE_ID: u64 = 8_275_660_292_518_663_123;
+
 fn voice_ack(request: &[u8]) -> Result<Vec<u8>> {
     let f = p::decode(request)?;
     let final_range = p::scalar(&f, 9)? != 0;
@@ -1125,13 +1128,16 @@ fn voice_ack(request: &[u8]) -> Result<Vec<u8>> {
         p::uint(5, 0),
         // Field 7 is the server message id on a non-final range; the final one
         // reports it at field 12 instead.
-        p::uint(7, if final_range { 0 } else { 77_000_003 }),
+        // Real ids are u64 - a live text came back as 8275660292518663123 - and the
+        // mock used a small number for a long time, which let a u32 narrowing bug
+        // survive every rehearsal.
+        p::uint(7, if final_range { 0 } else { VOICE_ID }),
         p::uint(8, 0),
         p::uint(9, u64::from(!final_range)),
         p::bytes(10, &p::message(&[p::uint(1, 0)])?),
     ];
     if final_range {
-        fields.push(p::uint(12, 77_000_003));
+        fields.push(p::uint(12, VOICE_ID));
     }
     p::message(&fields)
 }
