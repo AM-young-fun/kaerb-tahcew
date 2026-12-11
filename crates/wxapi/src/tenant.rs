@@ -37,6 +37,19 @@ pub struct Account {
     pub phase: Arc<Mutex<&'static str>>,
 }
 
+/// A Mochi custom-channel bridge: Mochi signs requests to us, we sign messages
+/// back to its callback. See docs/MOCHI.md.
+#[derive(Clone)]
+pub struct Mochi {
+    pub secret: String,
+    /// Which bound session sends the replies.
+    pub session: String,
+    /// Mochi's callback, `https://<mochi>/webhook/custom/<botId>`.
+    pub callback: Option<String>,
+    /// Shown as the account name in Mochi.
+    pub name: String,
+}
+
 /// Where new messages are POSTed, in addition to the SSE stream.
 #[derive(Clone)]
 pub struct Webhook {
@@ -54,6 +67,7 @@ pub struct Service {
     public_base: Option<String>,
     max_sessions: usize,
     webhook: Option<Webhook>,
+    mochi: Option<Mochi>,
     http: reqwest::Client,
     accounts: Arc<Mutex<HashMap<String, Arc<Account>>>>,
 }
@@ -67,6 +81,7 @@ impl Service {
         public_base: Option<String>,
         max_sessions: usize,
         webhook: Option<Webhook>,
+        mochi: Option<Mochi>,
     ) -> Self {
         Self {
             db,
@@ -76,12 +91,17 @@ impl Service {
             public_base,
             max_sessions: max_sessions.max(1),
             webhook,
+            mochi,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
             accounts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn mochi(&self) -> Option<&Mochi> {
+        self.mochi.as_ref()
     }
 
     pub fn db(&self) -> &Db {
@@ -479,8 +499,70 @@ impl Service {
             if let Some(hook) = &self.webhook {
                 self.deliver(hook.clone(), event);
             }
+            if let Some(mochi) = &self.mochi {
+                if !message.outgoing {
+                    self.forward_to_mochi(mochi.clone(), &account.id, message);
+                }
+            }
         }
         Ok(inserted)
+    }
+
+    /// WeChat -> Mochi: one signed envelope per incoming message.
+    fn forward_to_mochi(&self, mochi: Mochi, session: &str, message: &StoredMessage) {
+        let Some(callback) = mochi
+            .callback
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+        else {
+            return;
+        };
+        let client = self.http.clone();
+        let db = self.db.clone();
+        let session = session.to_string();
+        let message = message.clone();
+        tokio::spawn(async move {
+            let contacts = db.contacts(&session).unwrap_or_default();
+            let name_of = |who: &str| {
+                contacts
+                    .iter()
+                    .find(|c| c.username == who)
+                    .map(|c| c.display().to_string())
+                    .unwrap_or_else(|| who.to_string())
+            };
+            let is_group = message.peer.ends_with("@chatroom");
+            let body = json!({
+                "type": "message",
+                "id": mochi_message_id(&message),
+                "chat": {
+                    "id": message.peer,
+                    "kind": if is_group { "group" } else { "dm" },
+                    "name": name_of(&message.peer),
+                },
+                "sender": { "id": message.from, "name": name_of(&message.from) },
+                "text": message.text,
+                "mentionsBot": !is_group || message.text.contains('@'),
+                "addressesOthers": false,
+                "timestamp": i64::from(message.at) * 1000,
+                "replyMode": "async",
+            });
+            let raw = body.to_string();
+            let ts = now_millis();
+            let signature = mochi_sign(&mochi.secret, &ts, &raw);
+            match client
+                .post(&callback)
+                .header("content-type", "application/json")
+                .header("x-mochi-timestamp", ts)
+                .header("x-mochi-signature", signature)
+                .body(raw)
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => {}
+                Ok(response) => eprintln!("mochi callback answered HTTP {}", response.status()),
+                Err(e) => eprintln!("mochi callback failed: {e:#}"),
+            }
+        });
     }
 
     /// Best effort, off the sync loop: three tries, then give up and say so.
@@ -565,6 +647,52 @@ fn hex16_32(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Mochi's signature: `sha256=<hex HMAC-SHA256(secret, "<ts>.<body>")>`.
+pub fn mochi_sign(secret: &str, timestamp: &str, body: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(format!("{timestamp}.{body}").as_bytes());
+    format!(
+        "sha256={}",
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+pub fn now_millis() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_else(|_| "0".into())
+}
+
+/// Stable per chat, so Mochi can deduplicate a retried delivery.
+fn mochi_message_id(message: &StoredMessage) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(message.peer.as_bytes());
+    hasher.update(b"|");
+    hasher.update(message.from.as_bytes());
+    hasher.update(b"|");
+    hasher.update(message.at.to_string());
+    hasher.update(b"|");
+    hasher.update(message.text.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "wx-{}-{}",
+        message.at,
+        digest
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -633,6 +761,7 @@ mod tests {
                 url: format!("http://{address}/hook"),
                 secret: Some("s3cret".into()),
             }),
+            None,
         );
 
         let message = StoredMessage {

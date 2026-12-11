@@ -55,6 +55,7 @@ docker run -d --name wxapid \
 | `WXAPI_MAX_SESSIONS` | `32` | 同时处于 `pending` 的登录会话上限 |
 | `WXAPI_WEBHOOK_URL` | 空 | 新消息回调地址（不设就不回调），body 见 [WEBHOOK.md](WEBHOOK.md) |
 | `WXAPI_WEBHOOK_SECRET` | 空 | 设置后回调带 `x-wxapi-signature`（HMAC-SHA256） |
+| `WXAPI_MOCHI_SECRET` / `_SESSION` / `_CALLBACK` / `_NAME` | 空 | 启用 Mochi custom channel 的 bridge，见 [MOCHI.md](MOCHI.md) |
 
 ---
 

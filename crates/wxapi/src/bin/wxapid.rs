@@ -16,6 +16,7 @@
 //! ```
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -26,20 +27,23 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::path::PathBuf;
+use base64::Engine as _;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
 use wxapi::db::Db;
-use wxapi::tenant::{MediaKind, Service, Webhook};
+use wxapi::tenant::{mochi_sign, now_millis, MediaKind, Mochi, Service, Webhook};
 
 #[derive(Clone)]
 struct Ctx {
     service: Service,
     api_key: String,
     public_base: String,
+    mochi: Option<Mochi>,
 }
 
 #[tokio::main]
@@ -79,6 +83,21 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(32);
+    let mochi = match (
+        std::env::var("WXAPI_MOCHI_SECRET").ok().filter(|v| v.len() >= 16),
+        std::env::var("WXAPI_MOCHI_SESSION").ok().filter(|v| !v.is_empty()),
+    ) {
+        (Some(secret), Some(session)) => Some(Mochi {
+            secret,
+            session,
+            callback: std::env::var("WXAPI_MOCHI_CALLBACK")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            name: std::env::var("WXAPI_MOCHI_NAME").unwrap_or_else(|_| "WeChat".into()),
+        }),
+        _ => None,
+    };
+
     let webhook = std::env::var("WXAPI_WEBHOOK_URL")
         .ok()
         .map(|value| value.trim().to_string())
@@ -114,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
         },
         max_sessions,
         webhook.clone(),
+        mochi.clone(),
     );
     if let Some(hook) = &webhook {
         println!("webhook: {}", hook.url);
@@ -123,10 +143,18 @@ async fn main() -> anyhow::Result<()> {
         println!("resumed {resumed} bound session(s) from {}", db_path.display());
     }
 
+    if let Some(mochi) = &mochi {
+        println!(
+            "mochi bridge enabled: session {} (callback: {})",
+            &mochi.session[..8.min(mochi.session.len())],
+            mochi.callback.as_deref().unwrap_or("none")
+        );
+    }
     let ctx = Ctx {
         service,
         api_key,
         public_base,
+        mochi,
     };
     let app = router(ctx);
     let addr = format!("{bind}:{port}");
@@ -157,7 +185,11 @@ fn router(ctx: Ctx) -> Router {
     // session id is 128 random bits.
     let public = Router::new()
         .route("/healthz", get(healthz))
-        .route("/v1/sessions/{id}/qr.png", get(qr_png));
+        .route("/v1/sessions/{id}/qr.png", get(qr_png))
+        .route("/mochi/login", post(mochi_login))
+        .route("/mochi/send", post(mochi_send))
+        .route("/mochi/send-image", post(mochi_send_image))
+        .route("/mochi/ping", post(mochi_ping));
 
     public.merge(guarded).with_state(ctx)
 }
@@ -530,4 +562,177 @@ async fn probe_image(
 async fn sync_now(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let count = ctx.service.sync_now(&id).await?;
     Ok(Json(json!({ "new_messages": count })))
+}
+
+// ---------------------------------------------------------------------------
+// Mochi custom channel bridge (docs/MOCHI.md)
+// ---------------------------------------------------------------------------
+
+/// Check `X-Mochi-Timestamp` / `X-Mochi-Signature` against the configured
+/// secret. Mochi signs `<timestamp>.<raw body>`; the raw bytes matter, so the
+/// handlers take `Bytes`, never `Json`.
+fn mochi_check(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<(), StatusCode> {
+    let Some(mochi) = ctx.mochi.as_ref() else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let timestamp = headers
+        .get("x-mochi-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let signature = headers
+        .get("x-mochi-signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let sent: i64 = timestamp.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let now_ms: i64 = now_millis().parse().unwrap_or(0);
+    if (now_ms - sent).abs() > 5 * 60 * 1000 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let raw = std::str::from_utf8(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let expected = mochi_sign(&mochi.secret, timestamp, raw);
+    if !constant_time_eq(signature, &expected) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+async fn mochi_login(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, StatusCode> {
+    mochi_check(&ctx, &headers, &body)?;
+    let name = ctx
+        .mochi
+        .as_ref()
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "WeChat".into());
+    Ok(Json(json!({
+        "ok": true,
+        "account": { "id": "wechat", "name": name },
+    })))
+}
+
+async fn mochi_ping(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, StatusCode> {
+    mochi_check(&ctx, &headers, &body)?;
+    Ok(Json(json!({ "ok": true, "version": 1, "bot": "mochi" })))
+}
+
+#[derive(Deserialize)]
+struct MochiChatId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct MochiSendBody {
+    chat: MochiChatId,
+    #[serde(default)]
+    text: String,
+}
+
+async fn mochi_send(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    mochi_check(&ctx, &headers, &body).map_err(|s| ApiError(s, "bad mochi signature".into()))?;
+    let parsed: MochiSendBody = serde_json::from_slice(&body)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("bad body: {e}")))?;
+    let session = mochi_session(&ctx)?;
+    if parsed.text.trim().is_empty() {
+        // Nothing to send is a success for Mochi (a silent bot), not an error.
+        return Ok(Json(json!({ "ok": true, "skipped": "empty text" })));
+    }
+    ctx.service
+        .send_text(&session, &parsed.chat.id, &parsed.text)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MochiImage {
+    #[serde(default)]
+    data: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default, rename = "mimeType")]
+    mime_type: String,
+}
+
+#[derive(Deserialize)]
+struct MochiImageBody {
+    chat: MochiChatId,
+    image: MochiImage,
+}
+
+async fn mochi_send_image(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    mochi_check(&ctx, &headers, &body).map_err(|s| ApiError(s, "bad mochi signature".into()))?;
+    let parsed: MochiImageBody = serde_json::from_slice(&body)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("bad body: {e}")))?;
+    let session = mochi_session(&ctx)?;
+
+    let (path, temporary) = if let Some(url) = parsed
+        .image
+        .url
+        .as_deref()
+        .filter(|u| u.starts_with("http"))
+    {
+        (url.to_string(), None)
+    } else {
+        if parsed.image.data.is_empty() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "image.data is empty".into()));
+        }
+        let bytes = BASE64
+            .decode(parsed.image.data.as_bytes())
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("bad base64: {e}")))?;
+        let ext = match parsed.image.mime_type.as_str() {
+            "image/png" => "png",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => "jpg",
+        };
+        let dir = std::env::var("WXAPI_INCOMING")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("incoming"));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        let path = dir.join(format!("mochi-{}.{ext}", now_millis()));
+        std::fs::write(&path, &bytes)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+        (path.display().to_string(), Some(path))
+    };
+
+    let outcome = ctx
+        .service
+        .send_media(
+            &session,
+            &parsed.chat.id,
+            if temporary.is_none() { Some(path.as_str()) } else { None },
+            if temporary.is_some() { Some(path.as_str()) } else { None },
+            MediaKind::Image,
+            0,
+            0,
+            false,
+        )
+        .await;
+    if let Some(path) = temporary {
+        let _ = std::fs::remove_file(path);
+    }
+    outcome?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn mochi_session(ctx: &Ctx) -> Result<String, ApiError> {
+    ctx.mochi
+        .as_ref()
+        .map(|m| m.session.clone())
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "mochi bridge is not configured".into()))
 }
