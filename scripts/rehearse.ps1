@@ -67,6 +67,24 @@ Start-Sleep -Seconds 12
 
 $out = Get-Content (Join-Path $dir "wxapi.out") -Raw
 $err = Get-Content (Join-Path $dir "wxapi.err") -Raw
+# Send an image by URL, not path: a tiny local HTTP source, a POST that names the
+# url, and the receipt in the answer has to say it was accepted.
+Copy-Item (Join-Path $root ".wxapi\login-qr.png") (Join-Path $dir "byurl.png") -ErrorAction SilentlyContinue
+$urlPort = 8791
+$fileServer = Start-Process -FilePath "python" -ArgumentList "-m", "http.server", "$urlPort", "--bind", "127.0.0.1", "--directory", $dir `
+    -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dir "http.out") -RedirectStandardError (Join-Path $dir "http.err")
+Start-Sleep -Seconds 2
+$urlReceipt = ""
+try {
+    $answer = Invoke-RestMethod -Method Post "http://127.0.0.1:8767/api/send/image" `
+        -ContentType "application/json" `
+        -Body ('{"to":"wxid_mock_friend","url":"http://127.0.0.1:' + $urlPort + '/byurl.png"}')
+    $urlReceipt = $answer | ConvertTo-Json -Depth 6 -Compress
+} catch {
+    $urlReceipt = "error: " + $_.Exception.Message
+}
+Stop-Process -Id $fileServer.Id -Force -ErrorAction SilentlyContinue
+
 Stop-Process -Id $wxapi.Id -Force -ErrorAction SilentlyContinue
 Stop-Process -Id $sse.Id -Force -ErrorAction SilentlyContinue
 $events = Get-Content (Join-Path $dir "events.txt") -Raw
@@ -133,10 +151,11 @@ $checks = @{
     "a stale session renewed without a scan" = "renewed without a scan"
     "the event stream said ready" = "event: ready"
     "the event stream pushed a message" = '"type":"message"'
+    "an image sent by url was accepted" = '"accepted":true'
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

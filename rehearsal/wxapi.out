@@ -1,6 +1,6 @@
-设备名 / device name: Fiona's MacBook Pro
+设备名 / device name: Alex's MacBook Pro
 固定机房 / pinned hosts: 127.0.0.1 + 127.0.0.1
-设备标识 / device id: 6c363638…（UnifiedPCLinux x86_64，已随 state 目录固定）
+设备标识 / device id: 6c366134…（UnifiedPCLinux x86_64，已随 state 目录固定）
 HTTP API: http://127.0.0.1:8767
 
 == 微信扫码登录 / scan to log in ==
@@ -24,7 +24,7 @@ HTTP API: http://127.0.0.1:8767
     ▀▀▀▀▀▀▀ ▀▀▀ ▀    ▀▀▀▀ ▀ ▀▀  ▀    
                                      
                                      
-登录链接 / login link: https://login.weixin.qq.com/l/Kwou56kW1iY5xyNEcuHXIw==（签发 0 秒前）
+登录链接 / login link: https://login.weixin.qq.com/l/YQiW+8Bnqt1wXXzcXpzprg==（签发 0 秒前）
 二维码 PNG / QR png: .wxapi\login-qr.png
 提示：码约 3 分钟有效，失效会自动换新；扫码前重读一次 login-qr.png 最稳。
 手机已确认授权 / approved on the phone
@@ -42,7 +42,7 @@ HTTP API: http://127.0.0.1:8767
   其中可解析的聊天消息: 1 条
 心跳自检 / heartbeat ok: 服务端建议间隔 240s, selector 7（我们目前每 8s 同步一次）
 -- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
-  CDN 上传自检通过 / probe ok: {"aes_key_hex":"ba477676b2dcd41d882dc7529cb89162","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
+  CDN 上传自检通过 / probe ok: {"aes_key_hex":"af102faa290bbebdda8f073fbd6a0b86","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
   SILK 编码自检 / encoder ok: 4230 字节, 1 秒样本, 头部 [02, 23, 21, 53, 49, 4c, 4b, 5f, 56, 33]
 -- 自检结束 / self check done --
 目标联系人 / target: 备注 (wxid_mock_friend)
