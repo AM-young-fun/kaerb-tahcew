@@ -247,6 +247,44 @@ pub fn manual_auth(
     p::message(&[p::bytes(1, &rsa), p::bytes(2, &aes)])
 }
 
+/// `secautoauth` (CGI 763): renew a saved session from the `auto_auth_key` the
+/// original auth handed back, with no phone involvement.
+pub fn auto_auth(state: &AccountState, point: &[u8], computer_name: &str) -> Result<Vec<u8>> {
+    state.validate()?;
+    ensure!(point.len() == 57 && point[0] == 4, "invalid P-224 point");
+    let token = p::decode(&state.auto_auth_key)?;
+    let part1 = p::unbuffer(p::data(&token, 1)?)?;
+    let part2 = p::unbuffer(p::data(&token, 2)?)?;
+    ensure!(
+        part1.len() == 32 && !part2.is_empty(),
+        "unsupported saved auto-auth token"
+    );
+    let wt = p::message(&[p::bytes(4, &p::buffer(&[0]))])?;
+    let mut base_auth = vec![p::bytes(2, &wt)];
+    if !state.key_info.is_empty() {
+        base_auth.push(p::bytes(5, &p::buffer(&state.key_info)));
+    }
+    let aes = p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 12)?),
+        p::bytes(2, &p::message(&base_auth)?),
+        p::bytes(3, &p::buffer(&state.auto_auth_key)),
+        p::uint(6, 0),
+        p::bytes(9, text(computer_name, 255, true)?),
+        p::bytes(10, state.device.device_type.as_bytes()),
+        p::bytes(11, b"en"),
+        p::bytes(12, &[]),
+        p::bytes(19, state.device.device_type.as_bytes()),
+    ])?;
+    let rsa = p::message(&[
+        p::bytes(2, &p::buffer(&part1)),
+        p::bytes(
+            3,
+            &p::message(&[p::int32(1, 713), p::bytes(2, &p::buffer(point))])?,
+        ),
+    ])?;
+    p::message(&[p::bytes(1, &rsa), p::bytes(2, &aes)])
+}
+
 /// `logout`.
 pub fn logout_request(state: &AccountState) -> Result<Vec<u8>> {
     p::message(&[p::bytes(1, &base_request(&state.device, state.uin, 0)?)])

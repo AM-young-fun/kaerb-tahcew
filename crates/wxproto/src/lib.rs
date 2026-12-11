@@ -65,7 +65,7 @@ pub const DEFAULT_SHORT_HOST: &str = "short.weixin.qq.com";
 pub const NATIVE_PORT: u16 = 80;
 
 pub use client::{
-    AccountState, Client, DeviceProfile, LoginAttempt, LoginStatus, PendingAuth,
+    AccountState, Client, DeviceProfile, LoginAttempt, LoginStatus, PendingAuth, PendingQr,
     CLIENT_VERSION, DEVICE_TYPE,
 };
 pub use wire::{AddMessage, Contact, RoomRoster, SendReceipt, SyncBatch};

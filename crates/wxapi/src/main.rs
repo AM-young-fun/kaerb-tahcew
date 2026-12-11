@@ -188,6 +188,54 @@ async fn ensure_login(
     if client.account().is_some() {
         return Ok(());
     }
+
+    // A saved account is worth one cheap probe before anything interactive: the
+    // session may simply still be alive, and if it is not, `secautoauth` can
+    // usually renew it with no phone at all.
+    if store.has_account() {
+        match store.load_account() {
+            Ok(account) => {
+                println!(
+                    "发现已保存的登录态 {} / found a saved account, probing it",
+                    account.own_username
+                );
+                match client.adopt(account) {
+                    Ok(()) => match client.sync(&[]).await {
+                        Ok(batch) => {
+                            println!(
+                                "保存的会话仍然有效（本页 {} 条消息）/ saved session is alive",
+                                batch.commands.len()
+                            );
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "保存的会话已失效（{e:#}），尝试自动续期 / stale, trying secautoauth"
+                            );
+                            match client.renew("wxapi").await {
+                                Ok(account) => {
+                                    if let Err(e) = store.save_account(&account) {
+                                        eprintln!("cannot save the renewed account: {e:#}");
+                                    }
+                                    println!(
+                                        "自动续期成功，无需扫码 / renewed without a scan: uin={}",
+                                        account.uin
+                                    );
+                                    return Ok(());
+                                }
+                                Err(e) => eprintln!(
+                                    "自动续期失败，需要重新扫码 / renewal failed: {e:#}"
+                                ),
+                            }
+                        }
+                    },
+                    Err(e) => eprintln!("saved account rejected: {e:#}"),
+                }
+            }
+            Err(e) => eprintln!("cannot read the saved account: {e:#}"),
+        }
+    }
+
     if let Some(pending) = store.load_pending() {
         println!("发现上次已确认但未换凭证的登录 / retrying a previously approved login");
         if let Err(e) = client.set_hosts(&pending.long_host, &pending.short_host) {
@@ -219,10 +267,33 @@ async fn run_qr_login(
     link_holder: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
     let computer_name = "wxapi".to_string();
-    let mut attempt = client
-        .start_qr_login(&computer_name)
-        .await
-        .context("request a login QR from the WeChat login service")?;
+    // A challenge younger than this is still worth resuming: a restart must not
+    // invalidate the QR the user already has on screen.
+    const RESUME_LIMIT: u64 = 210;
+    let now = wire_time();
+    let resumed = store
+        .load_qr()
+        .filter(|qr| qr.age_seconds(now) < RESUME_LIMIT)
+        .and_then(|qr| qr.attempt().ok());
+    let mut attempt = match resumed {
+        Some(attempt) => {
+            println!(
+                "恢复上一次的二维码（{} 秒前）/ resuming the previous challenge",
+                store.load_qr().map(|q| q.age_seconds(now)).unwrap_or(0)
+            );
+            attempt
+        }
+        None => {
+            let attempt = client
+                .start_qr_login(&computer_name)
+                .await
+                .context("request a login QR from the WeChat login service")?;
+            if let Err(e) = store.save_qr(&wxproto::PendingQr::capture(&attempt, wire_time())) {
+                eprintln!("cannot persist the challenge: {e:#}");
+            }
+            attempt
+        }
+    };
     show_qr(&attempt, app_qr, link_holder);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(900);
@@ -248,6 +319,10 @@ async fn run_qr_login(
             match client.start_qr_login(&computer_name).await {
                 Ok(next) => {
                     println!("登录码到期，已换新 / challenge replaced");
+                    if let Err(e) = store.save_qr(&wxproto::PendingQr::capture(&next, wire_time()))
+                    {
+                        eprintln!("cannot persist the challenge: {e:#}");
+                    }
                     previous = Some(std::mem::replace(&mut attempt, next));
                     show_qr(&attempt, app_qr, link_holder);
                 }
@@ -262,6 +337,9 @@ async fn run_qr_login(
             Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
                 println!("二维码失效，重新获取 / QR expired, requesting a new one");
                 attempt = client.start_qr_login(&computer_name).await?;
+                if let Err(e) = store.save_qr(&wxproto::PendingQr::capture(&attempt, wire_time())) {
+                    eprintln!("cannot persist the challenge: {e:#}");
+                }
                 show_qr(&attempt, app_qr, link_holder);
                 refreshed_at = std::time::Instant::now();
             }
@@ -272,6 +350,11 @@ async fn run_qr_login(
                     match client.start_qr_login(&computer_name).await {
                         Ok(next) => {
                             attempt = next;
+                            if let Err(e) =
+                                store.save_qr(&wxproto::PendingQr::capture(&attempt, wire_time()))
+                            {
+                                eprintln!("cannot persist the challenge: {e:#}");
+                            }
                             show_qr(&attempt, app_qr, link_holder);
                             refreshed_at = std::time::Instant::now();
                         }
@@ -312,6 +395,7 @@ async fn run_qr_login(
     println!("已扫码，正在换取登录凭证 / approved, exchanging credentials");
     let account = client.complete_login(&mut attempt).await?;
     store.clear_pending();
+    store.clear_qr();
     println!("登录成功: uin={} 账号={}", account.uin, account.own_username);
     Ok(())
 }
@@ -322,6 +406,17 @@ fn show_qr(
     app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
     link_holder: &Arc<Mutex<Option<String>>>,
 ) {
+    if attempt.qr_png.is_empty() {
+        let existing = app_qr_dir().join("login-qr.png");
+        if !existing.is_file() {
+            eprintln!("(resumed challenge has no PNG on disk)");
+        }
+        let link = attempt.login_link();
+        println!("登录链接 / login link: {link}");
+        let _ = std::fs::write(app_qr_dir().join("login-link.txt"), format!("{link}\n"));
+        *link_holder.lock().unwrap() = Some(link);
+        return;
+    }
     match qr::console_qr(&attempt.qr_png) {
         Ok((content, art)) => {
             println!("\n== 微信扫码登录 / scan to log in ==");
@@ -762,21 +857,15 @@ async fn main() -> Result<()> {
     let store = AccountStore::new(&state_dir);
     let timeout = Duration::from_secs(30);
 
-    let client = match store.load_account() {
-        Ok(account) => {
-            println!(
-                "复用已保存的登录态 {} / reusing saved account (delete {} to log in again)",
-                account.own_username,
-                store.account_path().display()
-            );
-            Client::with_account(account, timeout)?
-        }
-        Err(_) => Client::new(timeout),
-    };
+    // Always start unbound: `ensure_login` owns the saved-account, renewal,
+    // pending-approval and QR paths in one place.
+    let client = Client::new(timeout);
     if let (Some(long), Some(short)) = (&cli.long_host, &cli.short_host) {
         println!("固定机房 / pinned hosts: {long} + {short}");
         client.set_hosts(long, short)?;
     }
+    // Touch the store early so a missing directory is not a surprise later.
+    let _ = store.root();
 
     let own = client.account().map(|a| a.own_username).unwrap_or_default();
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
