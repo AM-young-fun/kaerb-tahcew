@@ -7,6 +7,13 @@ See [`ANALYSIS.md`](ANALYSIS.md) for how each of them was obtained and
 
 Everything is little-endian unless marked **BE**.
 
+## A note on the numbers
+
+The header's cgi number is advisory: the service routes on the URL path. An
+installed client even ships its own name -> number table, which disagrees with the
+numbers here for every call it lists - see [CGI-NUMBERS.md](CGI-NUMBERS.md), and
+`scripts\cgi-table.ps1` to print that table and the comparison.
+
 ## 0. Shape of a call
 
 ```text

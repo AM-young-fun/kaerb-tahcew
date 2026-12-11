@@ -242,6 +242,7 @@ docs/API.md             the HTTP surface: paths, bodies, answers, errors
 docs/RUNBOOK.md         step by step: scan, what to expect, what to do
 docs/STATUS.md          what is proven vs not, and why
 docs/PROTOCOL.md        byte-level protocol reference
+docs/CGI-NUMBERS.md     the client's own cgi table vs the numbers we send
 docs/VERIFY.md          ordered verification walkthrough
 docs/ANALYSIS.md        what was learned from the installed client
 docs/spec/              condensed wire specs used while reimplementing
