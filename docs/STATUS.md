@@ -227,8 +227,15 @@ of strength:
   elevation" while approval prompts are off. No `zig`, `clang` or Linux `gcc` is on
   PATH either.
 
-So: the protocol code is verified for Linux; the C-bearing build is verified only on
-Windows. A first Linux `cargo build --release` is still ahead.
+**And it is no longer the strongest evidence.** The container workflow builds the
+image on `ubuntu-latest`, and its builder stage runs
+`cargo build --release -p wxapi --bin wxapid` - so the whole workspace, the C
+dependencies included (the vendored SILK, `libsqlite3-sys`, `ring`), is compiled on
+Linux on every push, and every run so far is green.
+
+So: Linux *building* is verified by CI. What remains is *running* it there - which
+needs a Linux box and a scan, not another compiler. The local cross-check above stays
+useful as the fast, offline version of the same question.
 
 ## `wxapid` smoke-tested against the live service
 
