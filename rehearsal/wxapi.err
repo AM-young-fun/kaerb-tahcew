@@ -1,7 +1,7 @@
 [mmtls] ClientHello sent (226 bytes)
 [mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
 [mmtls] handshake keys derived
-[mmtls] signature record opened, sig=70 bytes
+[mmtls] signature record opened, sig=71 bytes
 [mmtls] server signature verified
 [mmtls] 1 ticket(s)
 [mmtls] finished record opened
@@ -10,7 +10,7 @@
 [mmtls] ClientHello sent (226 bytes)
 [mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
 [mmtls] handshake keys derived
-[mmtls] signature record opened, sig=71 bytes
+[mmtls] signature record opened, sig=70 bytes
 [mmtls] server signature verified
 [mmtls] 1 ticket(s)
 [mmtls] finished record opened
@@ -471,4 +471,4 @@ uploaded 431/433 chunks
 uploaded 432/433 chunks
 uploaded 433/433 chunks
 file big.bin: 28311552 bytes, reservation=true
-reserved wxid_mock_friend_1796989148_1185253856: token 18 chars
+reserved wxid_mock_friend_1796989373_4053852750: token 18 chars
