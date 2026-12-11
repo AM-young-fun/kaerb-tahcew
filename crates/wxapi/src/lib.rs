@@ -284,7 +284,7 @@ async fn ensure_login(
                             eprintln!(
                                 "保存的会话已失效（{e:#}），尝试自动续期 / stale, trying secautoauth"
                             );
-                            match client.renew("wxapi").await {
+                            match client.renew(device_name()).await {
                                 Ok(account) => {
                                     if let Err(e) = store.save_account(&account) {
                                         eprintln!("cannot save the renewed account: {e:#}");
@@ -302,7 +302,7 @@ async fn ensure_login(
                                     // A push login needs no QR image: the phone gets a
                                     // confirmation prompt. Only reachable once an
                                     // account has been saved at least once.
-                                    match client.start_push_login("wxapi").await {
+                                    match client.start_push_login(device_name()).await {
                                         Ok(mut attempt) => {
                                             println!(
                                                 "已向手机推送登录确认，无需扫码 / pushed a confirmation to the phone"
@@ -400,7 +400,7 @@ async fn run_qr_login(
     app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
     link_holder: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
-    let computer_name = "wxapi".to_string();
+    let computer_name = device_name().to_string();
     // A challenge younger than this is still worth resuming: a restart must not
     // invalidate the QR the user already has on screen.
     // Matches the refresh backstop: a restart must not throw away a challenge
@@ -654,6 +654,7 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "chats": state.chats.len(),
         "sync_cursor_bytes": state.cursor.len(),
         "login_link": app.login_link.lock().unwrap().clone(),
+        "device_name": device_name(),
     }))
 }
 
@@ -1000,11 +1001,77 @@ pub fn err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
 // main
 // ---------------------------------------------------------------------------
 
+/// The name this process reports to WeChat. The phone shows it on the login
+/// card and in 登录设备管理, so it should look like an ordinary desktop instead
+/// of the process name.
+static DEVICE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn device_name() -> &'static str {
+    DEVICE_NAME.get().map(String::as_str).unwrap_or("")
+}
+
+fn set_device_name(name: &str) {
+    let _ = DEVICE_NAME.set(name.to_string());
+}
+
+/// A plausible desktop name, e.g. "Alex's MacBookPro".
+fn random_device_name() -> String {
+    const NAMES: &[&str] = &[
+        "Alex", "Cindy", "Daniel", "Eric", "Fiona", "Grace", "Henry", "Ivan", "Jason", "Kevin",
+        "Leo", "Lily", "Mia", "Nora", "Oscar", "Ryan", "Sam", "Sophie", "Tony", "Vera",
+    ];
+    const MACHINES: &[&str] = &["MacBookPro", "MacBook Pro", "Mac mini", "computer"];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let name = NAMES[(seed % NAMES.len() as u64) as usize];
+    let machine = MACHINES[((seed >> 32) % MACHINES.len() as u64) as usize];
+    format!("{name}'s {machine}")
+}
+
+/// `--device-name` > `WXAPI_DEVICE_NAME` > the name this state dir settled on
+/// before > a fresh random one, which is then remembered so a restart keeps it.
+fn resolve_device_name(state_dir: &std::path::Path, cli_name: Option<String>) -> String {
+    let path = state_dir.join("device-name.txt");
+    let usable = |name: &str| {
+        let name = name.trim();
+        !name.is_empty() && name.len() <= 255 && !name.contains('\0')
+    };
+    let mut chosen = None;
+    if let Some(name) = cli_name.filter(|n| usable(n)) {
+        chosen = Some(name.trim().to_string());
+    }
+    if chosen.is_none() {
+        if let Ok(name) = std::env::var("WXAPI_DEVICE_NAME") {
+            if usable(&name) {
+                chosen = Some(name.trim().to_string());
+            }
+        }
+    }
+    if chosen.is_none() {
+        if let Ok(saved) = std::fs::read_to_string(&path) {
+            if usable(&saved) {
+                chosen = Some(saved.trim().to_string());
+            }
+        }
+    }
+    let name = chosen.unwrap_or_else(random_device_name);
+    let _ = std::fs::create_dir_all(state_dir);
+    if std::fs::read_to_string(&path).ok().as_deref().map(str::trim) != Some(name.as_str()) {
+        let _ = std::fs::write(&path, format!("{name}\n"));
+    }
+    name
+}
+
 struct Cli {
     state_dir: PathBuf,
     port: u16,
     long_host: Option<String>,
     short_host: Option<String>,
+    /// Device name shown on the phone. Default: a random "<Name>'s MacBookPro".
+    device_name: Option<String>,
     /// After login: read-only self check, then one text to `contact`.
     verify: bool,
     contact: String,
@@ -1017,6 +1084,7 @@ fn parse_cli() -> Cli {
     let mut port = 8765u16;
     let mut long_host = None;
     let mut short_host = None;
+    let mut device_name = None;
     let mut verify = false;
     let mut contact = "测试联系人".to_string();
     let mut media = None;
@@ -1040,6 +1108,10 @@ fn parse_cli() -> Cli {
                 short_host = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--device-name" if i + 1 < args.len() => {
+                device_name = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--verify" => {
                 verify = true;
                 i += 1;
@@ -1055,7 +1127,7 @@ fn parse_cli() -> Cli {
             "--help" | "-h" => {
                 println!(
                     "wxapi [--state-dir DIR] [--port PORT] [--long-host H] [--short-host H]\n\
-                     \t[--verify] [--contact NAME] [--media IMAGE]"
+                     \t[--device-name NAME] [--verify] [--contact NAME] [--media IMAGE]"
                 );
                 std::process::exit(0);
             }
@@ -1070,6 +1142,7 @@ fn parse_cli() -> Cli {
         port,
         long_host,
         short_host,
+        device_name,
         verify,
         contact,
         media,
@@ -1095,6 +1168,9 @@ fn enable_utf8_console() {
 pub async fn main() -> Result<()> {
     enable_utf8_console();
     let cli = parse_cli();
+    let name = resolve_device_name(&cli.state_dir, cli.device_name.clone());
+    set_device_name(&name);
+    println!("设备名 / device name: {name}");
     let (state_dir, port) = (cli.state_dir, cli.port);
     let store = AccountStore::new(&state_dir);
     let timeout = Duration::from_secs(30);
