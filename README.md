@@ -120,6 +120,8 @@ needed once.
 crates/wxproto/src/     protocol implementation
 crates/wxproto/vendor/  SILK SDK (see its LICENSE files)
 crates/wxapi/src/       HTTP API + console login
+docs/PROTOCOL.md        byte-level protocol reference
+docs/VERIFY.md          ordered verification walkthrough
 docs/ANALYSIS.md        what was learned from the installed client
 docs/spec/              condensed wire specs used while reimplementing
 ```
