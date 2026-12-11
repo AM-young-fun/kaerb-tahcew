@@ -750,7 +750,14 @@ pub struct SendReceipt {
 
 pub fn decode_send(input: &[u8], destination: &str, client_id: u32) -> Result<SendReceipt> {
     let f = p::decode(input)?;
-    let code = p::scalar(&f, 1)? as u32 as i32;
+    // The live service wraps the base response (`1 = BaseResponse{1: Ret}`);
+    // the mock's older shape puts Ret straight into field 1. Both are in use,
+    // so accept either rather than failing a send that did happen.
+    let code = match f.iter().find(|f| f.number == 1).map(|f| &f.value) {
+        Some(p::Value::Varint(value)) => *value as u32 as i32,
+        Some(p::Value::Bytes(raw)) => p::scalar(&p::decode(raw)?, 1)? as u32 as i32,
+        _ => bail!("send response has no base response"),
+    };
     if code != 0 {
         return Ok(SendReceipt {
             accepted: false,
