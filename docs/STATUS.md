@@ -36,6 +36,13 @@ From this repo's own code, over the network:
 Replayed offline, from captured bytes: the whole prelogin envelope, signature
 verification and QR parse (`fixtures/live-getloginqrcode.json`).
 
+Re-run against the live service after all the later work, so the claims are not
+stale: the prelogin AAD/layout search still matches on its first candidate and
+misses the others, requesting CGIs 502/232/999/1 each returns a real challenge
+whose reply is nevertheless labelled 502 (routing is by path, the number is
+advisory), and the authenticated probes with a fabricated session still answer
+`-13` with an empty payload.
+
 ## Not yet exercised against the server
 
 The self check also exercises the CDN half for free: it synthesises a PNG and
