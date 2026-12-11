@@ -647,8 +647,7 @@ fn redirect(fields: &[p::Field]) -> Result<(String, String)> {
     let mut pairs = Vec::new();
     for field in hosts.iter().filter(|f| f.number == 2) {
         let p::Value::Bytes(raw) = &field.value else {
-            bail_redirect("invalid redirect entry")?;
-            unreachable!()
+            anyhow::bail!("invalid redirect entry");
         };
         let item = p::decode(raw)?;
         let source = std::str::from_utf8(p::data(&item, 1)?)?.to_string();
@@ -676,9 +675,6 @@ fn redirect(fields: &[p::Field]) -> Result<(String, String)> {
     Ok((long_host, short_host))
 }
 
-fn bail_redirect(message: &str) -> Result<()> {
-    anyhow::bail!("{message}")
-}
 
 #[cfg(test)]
 mod tests {
