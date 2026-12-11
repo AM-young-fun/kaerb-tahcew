@@ -75,6 +75,31 @@ async fn raw_full(port: u16, method: &str, path: &str, body: Option<&str>) -> Re
     Ok((status, head))
 }
 
+#[test]
+fn a_requested_device_type_applies_to_the_pinned_device() {
+    let root = std::env::temp_dir().join("wxapi-device-type-test");
+    let _ = std::fs::remove_dir_all(&root);
+    let store = wxproto::store::AccountStore::new(&root);
+
+    // first call pins one
+    let first = wxapi::pinned_device(&store, None).expect("create");
+    assert_eq!(store.load_device().unwrap().device_id, first.device_id);
+
+    // a requested type rewrites the type but keeps the identity
+    let changed = wxapi::pinned_device(&store, Some("Windows 10")).expect("apply");
+    assert_eq!(changed.device_type, "Windows 10");
+    assert_eq!(changed.device_id, first.device_id, "identity stays pinned");
+    assert_eq!(
+        store.load_device().unwrap().device_type,
+        "Windows 10",
+        "and the change is persisted"
+    );
+
+    // an empty request leaves it alone
+    let same = wxapi::pinned_device(&store, Some("  ")).expect("noop");
+    assert_eq!(same.device_type, "Windows 10");
+}
+
 #[tokio::test]
 async fn handlers_work_against_the_mock() -> Result<()> {
     let mock = Arc::new(Mock::new()?);
