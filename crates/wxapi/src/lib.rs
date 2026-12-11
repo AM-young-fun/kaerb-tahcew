@@ -1367,35 +1367,20 @@ pub async fn main() -> Result<()> {
         let app_qr = qr_png.clone();
         let app_link = login_link.clone();
         tokio::spawn(async move {
-            if let Err(e) = ensure_login(&client, &store, &app_qr, &app_link, &login_phase).await {
-                eprintln!("login failed: {e:#}");
-                return;
-            }
-            let account = match client.require_account() {
-                Ok(account) => account,
-                Err(_) => return,
-            };
-            if let Err(e) = store.save_account(&account) {
-                eprintln!("cannot save credentials: {e:#}");
-            }
-            *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
-            if verify_cfg.0 {
-                if verify_cfg.3 {
-                println!("（会发最多 4 条：文本 + 合成图片 + 现成视频 + 合成语音；--text-only 只发文本）");
-            }
-            verify(
-                &client,
-                &state,
-                &store,
-                &verify_cfg.1,
-                verify_cfg.2.as_deref(),
-                verify_cfg.3,
+            if let Err(e) = run_session(
+                client,
+                store,
+                state,
+                app_qr,
+                app_link,
+                login_phase,
+                shutdown,
+                verify_cfg,
             )
-            .await;
-            } else {
-                self_check(&client, &state, &store).await;
+            .await
+            {
+                eprintln!("session ended: {e:#}");
             }
-            sync_loop(client, state, store, shutdown).await;
         });
     }
 
@@ -1794,6 +1779,72 @@ fn wire_time() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Login, do the after-login work, sync until logged out, then go round again.
+///
+/// A logout clears the challenge and stops the sync loop, and the login loop
+/// lives in `ensure_login` - so without this the process would sit with no
+/// scannable code and a stale `login_link` in `status`, and only a restart could
+/// log in again.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session(
+    client: Client,
+    store: AccountStore,
+    state: Arc<Mutex<LocalState>>,
+    app_qr: Arc<Mutex<Option<Vec<u8>>>>,
+    link_holder: Arc<Mutex<Option<String>>>,
+    phase: Arc<Mutex<Option<&'static str>>>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    verify_cfg: (bool, String, Option<String>, bool),
+) -> Result<()> {
+    loop {
+        if let Err(e) = ensure_login(&client, &store, &app_qr, &link_holder, &phase).await {
+            eprintln!("login failed: {e:#}");
+            return Ok(());
+        }
+        let account = match client.require_account() {
+            Ok(account) => account,
+            Err(_) => {
+                // ensure_login came back without an account - its deadline
+                // expired, say. Stay in the loop instead of leaving the process
+                // with no way to log in.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        if let Err(e) = store.save_account(&account) {
+            eprintln!("cannot save credentials: {e:#}");
+        }
+        *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
+        if verify_cfg.0 {
+            if verify_cfg.3 {
+                println!("（会发最多 4 条：文本 + 合成图片 + 现成视频 + 合成语音；--text-only 只发文本）");
+            }
+            verify(
+                &client,
+                &state,
+                &store,
+                &verify_cfg.1,
+                verify_cfg.2.as_deref(),
+                verify_cfg.3,
+            )
+            .await;
+        } else {
+            self_check(&client, &state, &store).await;
+        }
+        sync_loop(client.clone(), state.clone(), store.clone(), shutdown.clone()).await;
+
+        // The sync loop only returns on shutdown, i.e. on a logout. Start over:
+        // the account and the challenge are already gone, so `ensure_login` mints
+        // a fresh challenge instead of resuming the dead one.
+        println!("已登出，重新开始扫码流程 / logged out, requesting a new challenge");
+        shutdown.store(false, std::sync::atomic::Ordering::Relaxed);
+        client.forget_account();
+        *app_qr.lock().unwrap() = None;
+        *link_holder.lock().unwrap() = None;
+        *phase.lock().unwrap() = None;
+    }
 }
 
 /// Adopt a session that appears in the state dir while we are running.
