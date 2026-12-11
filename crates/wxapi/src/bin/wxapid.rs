@@ -46,7 +46,9 @@ struct Ctx {
 async fn main() -> anyhow::Result<()> {
     let api_key = std::env::var("WXAPI_API_KEY").unwrap_or_default();
     let bind = std::env::var("WXAPI_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    // Railway (and most PaaS) inject PORT and expect the app to use it.
     let port: u16 = std::env::var("WXAPI_PORT")
+        .or_else(|_| std::env::var("PORT"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8080);
@@ -60,6 +62,16 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "wxapi-service".into());
     let device_type = std::env::var("WXAPI_DEVICE_TYPE").ok().filter(|v| !v.is_empty());
     let public_base = std::env::var("WXAPI_PUBLIC_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            // Railway hands the public hostname to the container; deriving the
+            // base from it means the QR URL works without extra configuration.
+            std::env::var("RAILWAY_PUBLIC_DOMAIN")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|domain| format!("https://{}", domain.trim().trim_end_matches('/')))
+        })
         .unwrap_or_default()
         .trim_end_matches('/')
         .to_string();

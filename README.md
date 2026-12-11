@@ -100,7 +100,8 @@ configuration is all environment (`WXAPI_API_KEY`, `WXAPI_DB`, `WXAPI_PUBLIC_URL
 `WXAPI_DEVICE_NAME`, `WXAPI_WEBHOOK_URL`, …). New messages can be streamed over
 SSE **or** POSTed to a webhook. Full contract, error codes and safety notes:
 [docs/INTEGRATION.md](docs/INTEGRATION.md); the webhook body and signature:
-[docs/WEBHOOK.md](docs/WEBHOOK.md).
+[docs/WEBHOOK.md](docs/WEBHOOK.md); deploying it on Railway:
+[docs/RAILWAY.md](docs/RAILWAY.md) (a volume on `/data` and one replica).
 
 ## Why this shape
 
