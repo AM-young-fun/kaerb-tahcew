@@ -112,6 +112,11 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     assert_eq!(body["logged_in"], true);
     assert_eq!(body["own_username"], OWN_USERNAME);
     assert_eq!(body["contacts"], 0);
+    assert!(
+        body.get("login_phase").is_some(),
+        "status reports how far the phone got"
+    );
+    assert!(body.get("challenge_age_seconds").is_some());
 
     // contacts come from the address book and land in the local state
     let body = wxapi::contacts(

@@ -52,6 +52,9 @@ pub struct App {
     /// Set by a clean logout so the sync loop stops instead of retrying a dead
     /// session every 20 seconds forever.
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// What the phone has done so far: "pending", "scanned", "approved". Lets a
+    /// caller tell "not scanned yet" from "waiting for you to confirm".
+    pub login_phase: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl App {
@@ -63,6 +66,7 @@ impl App {
             qr_png: Arc::new(Mutex::new(None)),
             login_link: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            login_phase: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -260,6 +264,7 @@ async fn ensure_login(
     store: &AccountStore,
     app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
     link_holder: &Arc<Mutex<Option<String>>>,
+    phase: &Arc<Mutex<Option<&'static str>>>,
 ) -> Result<()> {
     if client.account().is_some() {
         return Ok(());
@@ -393,7 +398,7 @@ async fn ensure_login(
             }
         }
     }
-    run_qr_login(client, store, app_qr, link_holder).await
+    run_qr_login(client, store, app_qr, link_holder, phase).await
 }
 
 /// Print the QR, then poll until the phone approves. Reprints whenever the
@@ -403,6 +408,7 @@ async fn run_qr_login(
     store: &AccountStore,
     app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
     link_holder: &Arc<Mutex<Option<String>>>,
+    phase: &Arc<Mutex<Option<&'static str>>>,
 ) -> Result<()> {
     let computer_name = device_name().to_string();
     // A challenge younger than this is still worth resuming: a restart must not
@@ -491,10 +497,12 @@ async fn run_qr_login(
         }
         match client.poll_login(&mut attempt).await {
             Ok(LoginStatus::Approved) => {
+                *phase.lock().unwrap() = Some("approved");
                 println!("手机已确认授权 / approved on the phone");
                 break attempt;
             }
             Ok(LoginStatus::Scanned) => {
+                *phase.lock().unwrap() = Some("scanned");
                 if last_status != Some(LoginStatus::Scanned) {
                     println!("已扫码，请在手机上点确认 / scanned, confirm on the phone");
                     last_status = Some(LoginStatus::Scanned);
@@ -502,6 +510,7 @@ async fn run_qr_login(
                 std::thread::sleep(Duration::from_millis(1200));
             }
             Ok(LoginStatus::Pending) => {
+                *phase.lock().unwrap() = Some("pending");
                 if last_status == Some(LoginStatus::Scanned) {
                     println!("回到未扫码状态（换码了）/ back to pending");
                     last_status = Some(LoginStatus::Pending);
@@ -717,6 +726,7 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "chats": state.chats.len(),
         "sync_cursor_bytes": state.cursor.len(),
         "login_link": app.login_link.lock().unwrap().clone(),
+        "login_phase": *app.login_phase.lock().unwrap(),
         // The code is only good for about three minutes, so a caller can check
         // freshness instead of guessing.
         "challenge_age_seconds": app
@@ -1328,6 +1338,7 @@ pub async fn main() -> Result<()> {
     let qr_png = Arc::new(Mutex::new(None::<Vec<u8>>));
     let login_link = Arc::new(Mutex::new(None::<String>));
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let login_phase: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
     let app = App {
         client: client.clone(),
         store: store.clone(),
@@ -1335,6 +1346,7 @@ pub async fn main() -> Result<()> {
         qr_png: qr_png.clone(),
         login_link: login_link.clone(),
         shutdown: shutdown.clone(),
+        login_phase: login_phase.clone(),
     };
 
     // Watch the state dir as well, so a session another copy of this binary
@@ -1355,7 +1367,7 @@ pub async fn main() -> Result<()> {
         let app_qr = qr_png.clone();
         let app_link = login_link.clone();
         tokio::spawn(async move {
-            if let Err(e) = ensure_login(&client, &store, &app_qr, &app_link).await {
+            if let Err(e) = ensure_login(&client, &store, &app_qr, &app_link, &login_phase).await {
                 eprintln!("login failed: {e:#}");
                 return;
             }
