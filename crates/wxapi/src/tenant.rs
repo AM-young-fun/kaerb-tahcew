@@ -367,7 +367,9 @@ impl Service {
         let (path, temporary) = self.media_source(url, path, keep).await?;
         let outcome = match kind {
             MediaKind::Image => media::send_image(&account.client, &to, path.as_path()).await,
-            MediaKind::Video => media::send_video(&account.client, &to, path.as_path(), seconds).await,
+            MediaKind::Video => {
+                media::send_video(&account.client, &to, path.as_path(), seconds, None).await
+            }
             MediaKind::Voice => {
                 media::send_voice(&account.client, &to, path.as_path(), duration_ms).await
             }

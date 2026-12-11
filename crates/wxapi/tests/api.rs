@@ -242,6 +242,7 @@ async fn handlers_work_against_the_mock() -> Result<()> {
         State(app.clone()),
         Json(wxapi::MediaBody {
             to: FRIEND.to_string(),
+            thumb: None,
             path: Some(image.display().to_string()),
             url: None,
             seconds: None,
@@ -317,7 +318,19 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     assert_eq!(mock.state.lock().unwrap().sent_text.len(), before);
 
     // and verify, which sends exactly one text to the named contact
-    wxapi::verify(&app.client, &app.state, &app.store, "张三", None, true).await;
+    // the walkthrough no longer harvests a video, so hand it one
+    let fake_video = std::env::temp_dir().join("wxapi-test-video.mp4");
+    std::fs::write(&fake_video, vec![7u8; 4096])?;
+    wxapi::verify(
+        &app.client,
+        &app.state,
+        &app.store,
+        "张三",
+        None,
+        Some(fake_video.as_path()),
+        true,
+    )
+    .await;
     let sent = mock.state.lock().unwrap().sent_text.clone();
     assert_eq!(sent.len(), before + 1, "verify sends exactly one text");
     assert!(sent.last().unwrap().contains("客户端已连通"));
@@ -347,7 +360,7 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     );
 
     // an unknown name is reported, and sends nothing further
-    wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None, false).await;
+    wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None, None, false).await;
     assert_eq!(mock.state.lock().unwrap().sent_text.len(), sent.len());
 
     // a port of its own: the mock already holds 80

@@ -149,7 +149,7 @@ async fn offline_session_against_the_mock() -> Result<()> {
     let outcome = wxproto::media::send_image(&client, ROOM, &image_path).await?;
     assert!(outcome.accepted);
 
-    let outcome = wxproto::media::send_video(&client, PEER, &video_path, 3).await?;
+    let outcome = wxproto::media::send_video(&client, PEER, &video_path, 3, None).await?;
     assert!(outcome.accepted);
     assert_eq!(outcome.message_type, 43);
     assert_eq!(outcome.server_message_id.as_deref(), Some("77000002"));

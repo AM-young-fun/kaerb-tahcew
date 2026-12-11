@@ -1129,6 +1129,7 @@ pub async fn probe_image(
             .ok_or_else(|| (StatusCode::BAD_GATEWAY, "not logged in".into()))?,
     };
     let media_body = MediaBody {
+        thumb: None,
         to: String::new(),
         path: body.path.clone(),
         url: body.url.clone(),
@@ -1158,6 +1159,10 @@ pub struct MediaBody {
     pub url: Option<String>,
     #[serde(default)]
     pub seconds: Option<u32>,
+    /// Optional JPEG shown in the recipient's bubble before the video downloads. Without
+    /// it the video arrives with a black thumbnail.
+    #[serde(default)]
+    pub thumb: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<u32>,
     /// Keep the downloaded copy instead of deleting it after the send.
@@ -1210,7 +1215,14 @@ pub async fn send_video(
     let to = resolve(&app, &body.to)?;
     let seconds = body.seconds.unwrap_or(3);
     let (path, temporary) = media_source(&app, &body).await?;
-    let outcome = media::send_video(&app.client, &to, path.as_path(), seconds)
+    let thumb_bytes = match body.thumb.as_deref() {
+        Some(thumb) => Some(
+            std::fs::read(thumb)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("cannot read thumbnail: {e}")))?,
+        ),
+        None => None,
+    };
+    let outcome = media::send_video(&app.client, &to, path.as_path(), seconds, thumb_bytes.as_deref())
         .await
         .map_err(err);
     if temporary {
@@ -1400,6 +1412,9 @@ struct Cli {
     /// After the text: also send a synthesised image and voice note, so one scan
     /// covers more than text.
     self_media: bool,
+    /// The video to send, named explicitly. It used to be harvested from the WeChat
+    /// cache, which sent a real clip out of the user's history as a test fixture.
+    video: Option<String>,
 }
 
 fn parse_cli() -> Cli {
@@ -1412,6 +1427,7 @@ fn parse_cli() -> Cli {
     let mut verify = false;
     let mut contact = "张三".to_string();
     let mut media = None;
+    let mut video = None;
     let mut self_media = true;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -1451,6 +1467,13 @@ fn parse_cli() -> Cli {
             }
             "--text-only" => self_media = false,
         "--self-media" => self_media = true,
+        // The video must be named explicitly. It used to be taken from the WeChat
+        // cache ("the smallest mp4 found"), which sent a real clip out of the user's
+        // own history as though it were a test fixture. Never again.
+        "--video" if i + 1 < args.len() => {
+            video = Some(args[i + 1].clone());
+            i += 2;
+        }
         "--media" if i + 1 < args.len() => {
                 media = Some(args[i + 1].clone());
                 i += 2;
@@ -1459,7 +1482,7 @@ fn parse_cli() -> Cli {
                 println!(
                     "wxapi [--state-dir DIR] [--port PORT] [--long-host H] [--short-host H]\n\
                      \t[--device-name NAME] [--device-type TYPE] [--verify] [--contact NAME] [--media IMAGE]
-	[--text-only]"
+	[--text-only] [--video FILE]"
                 );
                 std::process::exit(0);
             }
@@ -1480,6 +1503,7 @@ fn parse_cli() -> Cli {
         contact,
         media,
         self_media,
+        video,
     }
 }
 
@@ -1562,6 +1586,7 @@ pub async fn main() -> Result<()> {
         cli.verify,
         cli.contact.clone(),
         cli.media.clone(),
+        cli.video.clone(),
         cli.self_media,
     );
     let qr_png = Arc::new(Mutex::new(None::<Vec<u8>>));
@@ -1793,59 +1818,6 @@ fn short_path(path: &std::path::Path) -> String {
     text
 }
 
-fn find_sample_video() -> Option<std::path::PathBuf> {
-    let mut best: Option<(u64, std::path::PathBuf)> = None;
-    // Best effort on purpose: the 4.x client moved its data to `xwechat_files`, this
-    // machine still has the older `WeChat Files`, and on Linux none of the Windows
-    // variables exist - so both names are tried under both home variables, and the
-    // smallest file found anywhere wins.
-    let mut roots = Vec::new();
-    for var in ["USERPROFILE", "HOME"] {
-        if let Ok(home) = std::env::var(var) {
-            let home = std::path::PathBuf::from(home);
-            roots.push(home.join("Documents").join("WeChat Files"));
-            roots.push(home.join("Documents").join("xwechat_files"));
-            roots.push(home.join(".xwechat_files"));
-            roots.push(home.join(".config").join("xwechat"));
-        }
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push(std::path::PathBuf::from(appdata).join("Tencent").join("xwechat"));
-    }
-    for root in roots {
-        collect_smallest_mp4(&root, 6, &mut best);
-    }
-    best.map(|(_, path)| path)
-}
-
-fn collect_smallest_mp4(
-    dir: &std::path::Path,
-    depth: u32,
-    best: &mut Option<(u64, std::path::PathBuf)>,
-) {
-    if depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_smallest_mp4(&path, depth - 1, best);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
-            if let Ok(meta) = entry.metadata() {
-                // Small enough to be a real clip, big enough not to be a stub.
-                if (4096..=8 * 1024 * 1024).contains(&meta.len())
-                    && best.as_ref().map(|(n, _)| meta.len() < *n).unwrap_or(true)
-                {
-                    *best = Some((meta.len(), path));
-                }
-            }
-        }
-    }
-}
-
 /// Duration in seconds from the `mvhd` atom, so the message metadata is honest.
 fn mp4_duration_seconds(path: &std::path::Path) -> Option<u32> {
     let bytes = std::fs::read(path).ok()?;
@@ -1924,6 +1896,7 @@ pub async fn verify(
     store: &AccountStore,
     contact: &str,
     media_path: Option<&str>,
+    video_path: Option<&std::path::Path>,
     self_media: bool,
 ) {
     println!("\n===== 自动验收 / automated verification =====");
@@ -1984,21 +1957,23 @@ pub async fn verify(
             },
             Err(e) => println!("!! 无法生成自检图片 / cannot synthesise the image: {e:#}"),
         }
-        match find_sample_video() {
+        match video_path {
             Some(source) => {
-                let seconds = mp4_duration_seconds(&source).unwrap_or(5);
-                match media::send_video(client, &target, &source, seconds).await {
+                let seconds = mp4_duration_seconds(source).unwrap_or(5);
+                match media::send_video(client, &target, source, seconds, None).await {
                     Ok(outcome) if outcome.accepted => println!(
                         "视频已发送并确认 / video accepted: id={:?} {seconds}s {} 字节（取自 {}）",
                         outcome.server_message_id,
                         outcome.uploaded_bytes,
-                        short_path(&source)
+                        short_path(source)
                     ),
                     Ok(outcome) => println!("!! 视频被拒 / video rejected: {outcome:?}"),
                     Err(e) => println!("!! 视频发送失败 / video failed: {e:#}"),
                 }
             }
-            None => println!("（没找到现成的 mp4，跳过视频；用 --media 也可以发图）"),
+            None => println!(
+                "（没指定 --video，跳过视频。测试素材不该从私人聊天缓存里抓，所以要显式给）：--video 片段.mp4"
+            ),
         }
 
         match synthesized_voice(&voice_path) {
@@ -2058,7 +2033,7 @@ pub async fn run_session(
     link_holder: Arc<Mutex<Option<String>>>,
     phase: Arc<Mutex<Option<&'static str>>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    verify_cfg: (bool, String, Option<String>, bool),
+    verify_cfg: (bool, String, Option<String>, Option<String>, bool),
     last_sync: Arc<std::sync::atomic::AtomicU64>,
     sync_failures: Arc<std::sync::atomic::AtomicU32>,
     events: tokio::sync::broadcast::Sender<Value>,
@@ -2090,7 +2065,7 @@ pub async fn run_session(
         }
         *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
         if verify_cfg.0 {
-            if verify_cfg.3 {
+            if verify_cfg.4 {
                 println!("（会发最多 4 条：文本 + 合成图片 + 现成视频 + 合成语音；--text-only 只发文本）");
             }
             verify(
@@ -2099,7 +2074,8 @@ pub async fn run_session(
                 &store,
                 &verify_cfg.1,
                 verify_cfg.2.as_deref(),
-                verify_cfg.3,
+                verify_cfg.3.as_deref().map(std::path::Path::new),
+                verify_cfg.4,
             )
             .await;
         } else {

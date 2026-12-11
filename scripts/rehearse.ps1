@@ -9,6 +9,16 @@
 # exactly the matching check ("the event stream pushed a message", "a failed first
 # challenge was retried") and nothing else - tried once, on purpose.
 #
+# The walkthrough no longer harvests a video from the WeChat cache - it once sent a
+# real clip out of the user's history as though it were a fixture. The mock accepts any
+# bytes as long as the fields are right, so a small synthetic file stands in.
+$fakeVideo = Join-Path $dir "fake.mp4"
+if (-not (Test-Path $fakeVideo)) {
+    $bytes = New-Object byte[] 2048
+    (New-Object Random 7).NextBytes($bytes)
+    [System.IO.File]::WriteAllBytes($fakeVideo, $bytes)
+}
+
 # Expects this to print, in order: a login link, the scan/approval lines, the
 # read-only self check, four accepted sends and the round-trip line.
 param([switch]$NoBuild)
@@ -52,7 +62,7 @@ Write-Host ("challenge before the restart: " + $linkBefore)
 
 $wxapi = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
     -ArgumentList "--state-dir", (Join-Path $dir "state"), "--port", "8767", `
-                  "--long-host", "127.0.0.1", "--short-host", "127.0.0.1", "--verify" `
+                  "--long-host", "127.0.0.1", "--short-host", "127.0.0.1", "--verify", "--video", $fakeVideo `
     -WorkingDirectory $root -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $dir "wxapi.out") -RedirectStandardError (Join-Path $dir "wxapi.err")
 

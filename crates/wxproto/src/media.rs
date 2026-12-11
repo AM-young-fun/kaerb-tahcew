@@ -832,19 +832,29 @@ pub async fn send_video(
     destination: &str,
     path: &Path,
     seconds: u32,
+    thumb_source: Option<&[u8]>,
 ) -> Result<MediaOutcome> {
     let state = client.require_account()?;
     ensure!(seconds > 0, "video play length must be positive");
     let config = cdn_config(client).await?;
     let name = file_name(path);
     let plain = read(path)?;
-    let (thumb_plain, tw, th) = thumbnail(&plain).unwrap_or_else(|_| {
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(320, 240)
-            .write_to(&mut cursor, image::ImageFormat::Jpeg)
-            .ok();
-        (cursor.into_inner(), 320, 240)
-    });
+    // An MP4 is not an image, so nothing here can extract a frame: the caller has to
+    // supply a JPEG thumbnail, or the message arrives with a black one - which is
+    // exactly what the first live video did, and why it looked black on the phone.
+    let (thumb_plain, tw, th) = match thumb_source {
+        Some(jpeg) => thumbnail(jpeg).map_err(|e| anyhow::anyhow!("bad thumbnail: {e:#}"))?,
+        None => {
+            eprintln!(
+                "video {name}: no thumbnail supplied, sending a black one - the recipient \
+                 sees a black bubble. Pass the optional `thumb` (a JPEG) to avoid that."
+            );
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(320, 240)
+                .write_to(&mut cursor, image::ImageFormat::Jpeg)?;
+            (cursor.into_inner(), 320, 240)
+        }
+    };
     let aes_key = random::<16>()?;
     let object = Object::prepare(&plain, aes_key)?;
     let thumb = Object::prepare(&thumb_plain, aes_key)?;
