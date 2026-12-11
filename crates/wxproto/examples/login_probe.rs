@@ -144,5 +144,42 @@ async fn main() -> Result<()> {
         Err(e) => println!("282 logout -> transport error: {e:#}"),
     }
 
+    // --- the authenticated CGIs, with a fabricated session ---------------
+    //
+    // A fabricated account cannot pass authorisation, but the service still
+    // parses the request and answers *structurally*, which is how the live shape
+    // of a reply can be read without a scan. Anything that decodes into our
+    // expected fields here is one less surprise for the first real login.
+    println!("\n--- authenticated CGIs with a fabricated session ---");
+    let me = "wxid_probe_self".to_string();
+    let sync = wire::sync_request(&[], "UnifiedPCLinux x86_64", 6)?;
+    let contacts = wire::init_contacts_request(&me, 0, 0)?;
+    let get_contact = wire::contact_request(&account, &["wxid_probe_friend".to_string()])?;
+    let sync_contact = wire::contact_sync_request(&account, 0, 0, &[], &[])?;
+    let room = wire::room_request(&account, "12345678@chatroom", 0)?;
+    let heartbeat = wire::heartbeat_request(&account, &[])?;
+
+    for (cgi, path, request) in [
+        (138u16, "/cgi-bin/micromsg-bin/newsync", &sync),
+        (851, "/cgi-bin/micromsg-bin/initcontact", &contacts),
+        (182, "/cgi-bin/micromsg-bin/getcontact", &get_contact),
+        (8674, "/cgi-bin/micromsg-bin/contactsync", &sync_contact),
+        (551, "/cgi-bin/micromsg-bin/getchatroommemberdetail", &room),
+        (518, "/cgi-bin/micromsg-bin/heartbeat", &heartbeat),
+    ] {
+        let label = path.rsplit('/').next().unwrap_or(path);
+        match client.prelogin_probe_code(cgi, path, request, &[]).await {
+            Ok((reply, code, mode)) => {
+                let fields: Vec<u32> = p::decode(&reply)
+                    .map(|f| f.iter().map(|f| f.number).collect())
+                    .unwrap_or_default();
+                println!("{cgi:>5} {label:<28} code={code} mode={mode} {} bytes, fields {fields:?}", reply.len());
+            }
+            Err(e) => {
+                println!("{cgi:>5} {label:<28} error: {e:#}");
+            }
+        }
+    }
+
     Ok(())
 }
