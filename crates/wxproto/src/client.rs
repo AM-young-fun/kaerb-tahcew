@@ -1142,6 +1142,39 @@ fn serve_lan(listener: tokio::net::TcpListener) {
     }
 
     /// Look up 1..=2 identities in full.
+    /// The group catalog, paged. Complements the address book: a group that is
+    /// not in the contact list still appears here.
+    pub async fn sync_chatrooms(&self, max_pages: usize) -> Result<Vec<Contact>> {
+        let state = self.require_account()?;
+        let mut cursor: Vec<u8> = Vec::new();
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..max_pages {
+            let request = wire::chatroom_catalog_request(&state, &cursor)?;
+            let reply = self
+                .rpc(15595, "/cgi-bin/micromsg-bin/syncsimplechatroomdata", &request)
+                .await?;
+            let page = wire::decode_chatroom_catalog(&reply)?;
+            for contact in page.contacts {
+                if seen.insert(contact.username.clone()) {
+                    out.push(contact);
+                }
+            }
+            // `!more || next_cursor != sent_cursor` is the documented guard.
+            if !page.more || page.cursor == cursor || page.cursor.is_empty() {
+                break;
+            }
+            cursor = page.cursor;
+            if page.wait_seconds > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    u64::from(page.wait_seconds.min(5)),
+                ))
+                .await;
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn lookup_contacts(&self, usernames: &[String]) -> Result<Vec<Contact>> {
         let state = self.require_account()?;
         let request = wire::contact_request(&state, usernames)?;

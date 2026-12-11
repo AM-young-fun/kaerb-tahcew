@@ -128,10 +128,18 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("{e:?}"))?
     .0;
     let list = body.as_array().expect("an array of contacts");
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["username"], FRIEND);
-    assert_eq!(list[0]["display"], "备注");
-    assert_eq!(list[0]["is_group"], false);
+    let friend = list
+        .iter()
+        .find(|c| c["username"] == FRIEND)
+        .unwrap_or_else(|| panic!("the friend is missing from {list:?}"));
+    assert_eq!(friend["display"], "备注");
+    assert_eq!(friend["is_group"], false);
+    // the group catalog rides along, marked as a group
+    let group = list
+        .iter()
+        .find(|c| c["is_group"] == true)
+        .expect("the catalog group");
+    assert_eq!(group["username"], "2222@chatroom");
 
     // a send resolves the display name through that address book
     let body = wxapi::send_text(
@@ -192,8 +200,12 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     assert_eq!(body["messages"][0]["text"], "hello from the mock");
 
+    // the group catalog put a group in, even though it is not a contact
     let groups = wxapi::groups(State(app.clone())).await.0;
-    assert!(groups.as_array().expect("an array").is_empty());
+    let groups = groups.as_array().expect("an array");
+    assert_eq!(groups.len(), 1, "only the catalog group: {groups:?}");
+    assert_eq!(groups[0]["peer"], "2222@chatroom");
+    assert_eq!(groups[0]["display"], "一个群");
 
     let body = wxapi::room(State(app.clone()), Query(wxapi::PeerQuery { peer: ROOM.into() }))
         .await
@@ -268,7 +280,10 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     wxapi::self_check(&app.client, &app.state, &app.store).await;
     {
         let state = app.state.lock().unwrap();
-        assert_eq!(state.contacts.len(), 1, "the self check should fetch contacts");
+        assert!(
+            state.contacts.iter().any(|c| c.username == FRIEND),
+            "the self check should fetch contacts"
+        );
         assert!(!state.cursor.is_empty(), "and advance the cursor");
     }
     assert_eq!(

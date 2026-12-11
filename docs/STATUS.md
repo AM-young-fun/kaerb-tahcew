@@ -110,3 +110,11 @@ The file is replaced that often, the console announces each challenge with its
 age, and /api/status carries challenge_age_seconds. An older claim in the
 runbook (eighteen minutes) was wrong: the ring keeps polling old challenges, but
 it does not bring an expired one back.
+
+## Group catalog
+
+syncsimplechatroomdata (15595) is implemented and its page is merged into the
+contact list, so /api/groups and sending to a room by name do not depend on the
+address book containing the group. The paging guard is the documented one: stop
+when the reply says no more, when the cursor does not move, or when it comes back
+empty.

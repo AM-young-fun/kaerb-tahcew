@@ -828,7 +828,7 @@ async fn hydrate_contacts(client: &Client) -> anyhow::Result<Vec<StoredContact>>
     match client.sync_contacts(64).await {
         Ok(contacts) if !contacts.is_empty() => {
             println!("通讯录：contactsync 一次拿到 {} 条", contacts.len());
-            return Ok(contacts.into_iter().map(to_stored).collect());
+            return Ok(with_catalog(client, contacts).await);
         }
         Ok(_) => eprintln!("contactsync 返回空，回退到 initcontact 遍历"),
         Err(e) => eprintln!("contactsync 失败（{e:#}），回退到 initcontact 遍历"),
@@ -849,6 +849,32 @@ async fn hydrate_contacts(client: &Client) -> anyhow::Result<Vec<StoredContact>>
         }
     }
     Ok(contacts)
+}
+
+/// Add the group catalog to whatever the address book gave us.
+///
+/// A group the account is in is not guaranteed to be in the contact list, and the
+/// catalog is the call that lists them, so `/api/groups` and sending to a room by
+/// name do not depend on the address book being complete.
+async fn with_catalog(client: &Client, contacts: Vec<wxproto::wire::Contact>) -> Vec<StoredContact> {
+    let mut stored: Vec<StoredContact> = contacts.into_iter().map(to_stored).collect();
+    match client.sync_chatrooms(8).await {
+        Ok(groups) if !groups.is_empty() => {
+            let mut known: std::collections::HashSet<String> =
+                stored.iter().map(|c| c.username.clone()).collect();
+            let mut added = 0;
+            for group in groups {
+                if known.insert(group.username.clone()) {
+                    stored.push(to_stored(group));
+                    added += 1;
+                }
+            }
+            println!("群目录：新增 {added} 个群（共 {} 条联系人/群）", stored.len());
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("群目录失败（{e:#}），只用通讯录"),
+    }
+    stored
 }
 
 async fn refresh_contacts(app: &App) -> Result<(), (StatusCode, String)> {

@@ -628,6 +628,64 @@ pub fn decode_heartbeat(input: &[u8]) -> Result<Heartbeat> {
     })
 }
 
+/// Group catalog (`syncsimplechatroomdata`, CGI 15595): request is a base
+/// request plus the cursor, nothing else.
+pub fn chatroom_catalog_request(state: &AccountState, cursor: &[u8]) -> Result<Vec<u8>> {
+    ensure!(cursor.len() <= 64 * 1024, "catalog cursor too large");
+    p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, cursor),
+    ])
+}
+
+/// One catalog page: the contacts it carries and what to do next.
+#[derive(Clone, Debug)]
+pub struct CatalogPage {
+    pub contacts: Vec<Contact>,
+    pub cursor: Vec<u8>,
+    pub more: bool,
+    pub wait_seconds: u32,
+}
+
+pub fn decode_chatroom_catalog(input: &[u8]) -> Result<CatalogPage> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "group catalog returned {code}");
+    let mut contacts = Vec::new();
+    for field in f.iter().filter(|field| field.number == 2) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail!("invalid catalog entry");
+        };
+        contacts.push(decode_contact(raw)?);
+    }
+    let cursor = p::optional_data(&f, 3)?.unwrap_or_default().to_vec();
+    let (more, wait_seconds) = match p::optional_data(&f, 4)? {
+        Some(raw) => {
+            let control = p::decode(raw)?;
+            (
+                matches!(p::optional(&control, 1)?, Some(p::Value::Varint(1))),
+                p::optional(&control, 2)?
+                    .and_then(|value| match value {
+                        p::Value::Varint(seconds) => Some(*seconds as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0),
+            )
+        }
+        None => (false, 0),
+    };
+    ensure!(
+        !more || !cursor.is_empty(),
+        "catalog says more but sent no cursor"
+    );
+    Ok(CatalogPage {
+        contacts,
+        cursor,
+        more,
+        wait_seconds,
+    })
+}
+
 /// Decode a batch of sync commands out of a NewSync reply.
 pub fn decode_sync(input: &[u8], prior: &[u8]) -> Result<SyncBatch> {
     let f = p::decode(input)?;
@@ -1421,6 +1479,47 @@ mod tests {
         // and a reply with neither shape is an error, not a silent 0
         let empty = p::message(&[p::uint(2, 1)]).unwrap();
         assert!(p::base_code(&p::decode(&empty).unwrap()).is_err());
+    }
+
+    #[test]
+    fn catalog_request_and_page_shape() {
+        let state = crate::client::test_state();
+        let request = chatroom_catalog_request(&state, &[1, 2]).unwrap();
+        let f = p::decode(&request).unwrap();
+        p::data(&f, 1).unwrap();
+        assert_eq!(p::data(&f, 2).unwrap(), &[1, 2]);
+
+        let contact = |name: &str| {
+            p::message(&[
+                p::bytes(1, &p::bytes(1, name.as_bytes())),
+                p::bytes(2, &p::bytes(1, b"group")),
+            ])
+            .unwrap()
+        };
+        let page = p::message(&[
+            p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+            p::bytes(2, &contact("1@chatroom")),
+            p::bytes(3, b"next"),
+            p::bytes(
+                4,
+                &p::message(&[p::uint(1, 1), p::uint(2, 30)]).unwrap(),
+            ),
+        ])
+        .unwrap();
+        let page = decode_chatroom_catalog(&page).unwrap();
+        assert_eq!(page.contacts.len(), 1);
+        assert_eq!(page.contacts[0].username, "1@chatroom");
+        assert_eq!(page.cursor, b"next");
+        assert!(page.more);
+        assert_eq!(page.wait_seconds, 30);
+
+        // more without a cursor is refused
+        let bad = p::message(&[
+            p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+            p::bytes(4, &p::message(&[p::uint(1, 1)]).unwrap()),
+        ])
+        .unwrap();
+        assert!(decode_chatroom_catalog(&bad).is_err());
     }
 
     #[test]

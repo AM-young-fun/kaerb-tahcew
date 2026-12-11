@@ -604,6 +604,12 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                         p::uint(3, 7),
                     ])?
                 }
+                15595 => p::message(&[
+                    p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+                    p::bytes(2, &mod_contact("2222@chatroom", "一个群", "")?),
+                    p::bytes(3, b"done"),
+                    p::bytes(4, &p::message(&[p::uint(1, 0)])?),
+                ])?,
                 551 => room_reply(&body)?,
                 379 => cdn_reply(mock)?,
                 110 => {
