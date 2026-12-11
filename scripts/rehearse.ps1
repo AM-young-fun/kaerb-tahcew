@@ -126,6 +126,11 @@ try {
         -ContentType "application/json" `
         -Body '{"to":"2222@chatroom","text":"[wxapi] rehearsal group text"}'
     $groupReceipt = $groupAnswer | ConvertTo-Json -Depth 6 -Compress
+    # and a media send to the group: the requirement is "a person *or a group*",
+    # and only the text had been exercised against a room.
+    $groupImage = Invoke-RestMethod -Method Post "http://127.0.0.1:8767/api/send/image" `
+        -ContentType "application/json" `
+        -Body ('{"to":"2222@chatroom","url":"http://127.0.0.1:' + $urlPort + '/byurl.png"}') | ConvertTo-Json -Depth 6 -Compress
     $roster = (Invoke-RestMethod "http://127.0.0.1:8767/api/room?peer=2222@chatroom") | ConvertTo-Json -Depth 6 -Compress
 } catch {
     $groupReceipt = "error: " + $_.Exception.Message
@@ -233,12 +238,13 @@ $checks = @{
     "a refused renewal escalated to a push" = "pushed a confirmation"
     "an image sent by url was accepted" = '"accepted":true'
     "a group text was accepted" = '"to":"2222@chatroom"'
+    "a group image was accepted" = '"accepted":true'
     "the group roster came back" = '"member_count"'
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
 $before = Get-Content (Join-Path $dir "before.out") -Raw
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster`n$before`n$resumeLine`n$logoutLine`n$fourth"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$groupImage`n$roster`n$before`n$resumeLine`n$logoutLine`n$fourth"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

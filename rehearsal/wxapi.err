@@ -1,7 +1,7 @@
 [mmtls] ClientHello sent (226 bytes)
 [mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
 [mmtls] handshake keys derived
-[mmtls] signature record opened, sig=70 bytes
+[mmtls] signature record opened, sig=72 bytes
 [mmtls] server signature verified
 [mmtls] 1 ticket(s)
 [mmtls] finished record opened
@@ -18,6 +18,8 @@ uploaded 1/4 chunks
 uploaded 2/4 chunks
 uploaded 3/4 chunks
 uploaded 4/4 chunks
+uploaded 1/1 chunks
+uploaded 1/1 chunks
 uploaded 1/1 chunks
 uploaded 1/1 chunks
 uploaded 1/1 chunks

@@ -17,7 +17,7 @@ uploaded 1/1 chunks
 [mmtls] ClientHello sent (226 bytes)
 [mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
 [mmtls] handshake keys derived
-[mmtls] signature record opened, sig=72 bytes
+[mmtls] signature record opened, sig=70 bytes
 [mmtls] server signature verified
 [mmtls] 1 ticket(s)
 [mmtls] finished record opened
@@ -26,7 +26,7 @@ sync: not logged in（连续第 1 次失败）
 [mmtls] ClientHello sent (226 bytes)
 [mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
 [mmtls] handshake keys derived
-[mmtls] signature record opened, sig=71 bytes
+[mmtls] signature record opened, sig=70 bytes
 [mmtls] server signature verified
 [mmtls] 1 ticket(s)
 [mmtls] finished record opened
