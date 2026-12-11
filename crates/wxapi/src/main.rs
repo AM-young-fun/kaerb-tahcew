@@ -229,7 +229,11 @@ async fn run_qr_login(
     // Wall-clock, not a poll counter: a challenge silently stops being usable
     // after a couple of minutes, and a run of transport errors must not stop us
     // replacing it.
-    let refresh_every = Duration::from_secs(110);
+    // Deliberately long. A challenge that still answers `Pending` is usable, and
+    // replacing it on a short timer means whatever the user already has open is
+    // stale by the time they scan. The server-declared expiry below is the real
+    // trigger; this is only a safety net.
+    let refresh_every = Duration::from_secs(300);
     let mut refreshed_at = std::time::Instant::now();
     // A replaced challenge stays scannable on the phone for a while, so keep
     // polling it: otherwise a scan that lands on the previous QR is lost.
@@ -330,6 +334,7 @@ fn show_qr(
     }
     let link = attempt.login_link();
     println!("登录链接 / login link: {link}");
+    let _ = std::fs::write(app_qr_dir().join("login-link.txt"), format!("{link}\n"));
     *link_holder.lock().unwrap() = Some(link);
     let _ = std::fs::write(app_qr_dir().join("login-qr.png"), &attempt.qr_png);
     println!(
