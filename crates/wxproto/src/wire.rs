@@ -72,7 +72,7 @@ pub fn decode_qr(input: &[u8]) -> Result<QrResponse> {
     let image = p::unbuffer(p::data(&f, 2)?)?;
     let identifier = p::data(&f, 3)?.to_vec();
     p::scalar(&f, 4)?;
-    let notify_key = p::unbuffer(p::data(&f, 5)?)?;
+    let notify_key = p::stringish(p::data(&f, 5)?)?;
     ensure!(
         !identifier.is_empty()
             && identifier.len() <= 4096
@@ -146,8 +146,7 @@ pub fn decode_lan(input: &[u8]) -> Result<String> {
         Some(_) => p::data(&outer, 2)?.to_vec(),
         None => p::data(&inner, 2)?.to_vec(),
     };
-    let wrapped = p::decode(&packed)?;
-    let token = String::from_utf8(p::optional_data(&wrapped, 1)?.unwrap_or_default().to_vec())?;
+    let token = String::from_utf8(p::stringish(&packed)?)?;
     ensure!(token.len() <= 4096, "invalid LAN token");
     Ok(token)
 }
@@ -296,7 +295,7 @@ pub fn decode_push(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     ensure!(code == 0, "pushloginurl returned {code}");
     let identifier = p::data(&f, 2)?.to_vec();
     ensure!(identifier.len() == 20, "unexpected pushed identifier length");
-    let notify_key = p::unbuffer(p::data(&f, 3)?)?;
+    let notify_key = p::stringish(p::data(&f, 3)?)?;
     ensure!(notify_key.len() == 16, "unexpected pushed notify key length");
     Ok((identifier, notify_key))
 }
@@ -1258,6 +1257,19 @@ mod tests {
         // and a reply with neither shape is an error, not a silent 0
         let empty = p::message(&[p::uint(2, 1)]).unwrap();
         assert!(p::base_code(&p::decode(&empty).unwrap()).is_err());
+    }
+
+    #[test]
+    fn stringish_accepts_both_wrappers() {
+        let sk = p::message(&[p::bytes(1, b"hello")]).unwrap();
+        assert_eq!(p::stringish(&sk).unwrap(), b"hello");
+        let buffer = p::message(&[p::uint(1, 5), p::bytes(2, b"hello")]).unwrap();
+        assert_eq!(p::stringish(&buffer).unwrap(), b"hello");
+        // an empty SKString is fine, an empty field is not
+        let empty = p::message(&[p::bytes(1, b"")]).unwrap();
+        assert!(p::stringish(&empty).unwrap().is_empty());
+        assert!(p::stringish(&p::message(&[p::uint(1, 4), p::bytes(2, b"abc")]).unwrap()).is_err());
+        assert!(p::stringish(&p::message(&[p::uint(9, 1)]).unwrap()).is_err());
     }
 
     #[test]
