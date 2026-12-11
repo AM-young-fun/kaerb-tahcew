@@ -58,7 +58,7 @@ $ wxapi --state-dir ./state --port 8765
   POST /api/probe/image  {"path":"a.jpg"}          # CDN upload, no message
   POST /api/send/text    {"to":"张三","text":"hi"}
   POST /api/send/image   {"to":"张三","path":"a.jpg"}
-  POST /api/send/video   {"to":"张三","path":"a.mp4","seconds":3}
+  POST /api/send/video   {"to":"张三","path":"a.mp4","seconds":3,"thumb":"frame.jpg"}
   POST /api/send/voice   {"to":"张三","path":"a.wav"}
   POST /api/send/file    {"to":"张三","path":"notes.txt"}   # an attachment
   POST /api/logout

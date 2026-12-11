@@ -107,7 +107,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8765/api/send/image `
   -Body '{"to":"张三","path":"C:\\path\\to\\a.jpg"}'
 ```
 
-视频（`seconds` 是上报的播放时长，必须 > 0；MP4 原样上传，不转码）：
+视频（`seconds` 是上报的播放时长，必须 > 0；MP4 原样上传，不转码。**强烈建议带 `thumb`**：
+一张 JPEG 缩略图。不带的话消息能发出去，但对方气泡里是**黑屏**——我们从 MP4 里抽不出帧，
+只能退回一张全黑图（现在会明确警告））：
 
 ```powershell
 Invoke-RestMethod -Method Post http://127.0.0.1:8765/api/send/video `

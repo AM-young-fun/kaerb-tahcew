@@ -89,7 +89,7 @@ actually received it, so an alias can be checked.
 | --- | --- |
 | `POST /api/send/text` | `text` |
 | `POST /api/send/image` | `path` - png/jpg, uploaded as the standard object |
-| `POST /api/send/video` | `path` - mp4, and `seconds` > 0 (the reported play time; the file is not transcoded) |
+| `POST /api/send/video` | `path` - mp4, `seconds` > 0 (the reported play time; the file is not transcoded) | **`thumb`**: a JPEG for the recipient's preview; without it the bubble is black. |
 | `POST /api/send/voice` | `path` - 16 kHz mono WAV, encoded to SILK, or `duration_ms` for the reported length |
 | `POST /api/send/file` | `path` or `url` - any file, sent as a WeChat `appmsg` attachment (message type 49). Files above 25 MiB would need a reservation. |
 
