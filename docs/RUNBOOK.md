@@ -124,8 +124,23 @@ Voice wants SILK; a 16 kHz mono WAV is converted for you.
 
 ## 5. Groups
 
-Once a person works, point the same endpoints at a room id (`...@chatroom`),
-which `/api/groups` lists. Nothing else changes - the mock covers that path too.
+Once a person works, point the same endpoints at a room id (`...@chatroom`). A room
+id is also accepted as a display name, like a contact.
+
+```powershell
+(Invoke-RestMethod http://127.0.0.1:8765/api/groups) | Select-Object peer, display
+# pick one, then - the same four calls as for a person
+Invoke-RestMethod -Method Post http://127.0.0.1:8765/api/send/text `
+  -ContentType "application/json" -Body '{"to":"<peer>","text":"[wxapi] group test"}'
+# who is in it, and who runs it:
+Invoke-RestMethod "http://127.0.0.1:8765/api/room?peer=<peer>" | Select-Object member_count, owner
+```
+
+Media is the same three calls with the room as `to`; the offline rehearsal sends a
+group text *and* an image, so the path is not untested when you first use it.
+
+A group message is read by everyone in the room - that is the only reason to be more
+cautious here than with one contact. Nothing else differs.
 
 ## 6. Stopping
 
