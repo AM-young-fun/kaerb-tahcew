@@ -182,6 +182,9 @@ database and an API key it starts, answers `GET /healthz` with
 returns `200 image/png` (3787 bytes), so the whole login hand-off works before a
 phone is involved. Binding an account needs the scan, as with `wxapi`.
 
+scripts\wxapid-smoke.ps1 reproduces all of this on a scratch database
+(12 checks, no phone):
+
 Its boundary behaves exactly as documented, checked route by route:
 
 | request | answer |

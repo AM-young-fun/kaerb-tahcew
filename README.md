@@ -184,6 +184,9 @@ un.ps1 -NoBuild        # reuse the binary
 scriptsuild.ps1               # just build (stops a running server first)
 `
 
+scripts\wxapid-smoke.ps1 does the same for the multi-tenant service, on a scratch
+database (its boundary and session lifecycle, no phone).
+
 scripts\rehearse.ps1 runs the whole walkthrough against the offline mock, with no
 phone and no real challenge: it binds the mock on 127.0.0.1:80/:443, points the
 binary at it, and checks twenty steps, including four process starts and the event stream.
