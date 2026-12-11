@@ -1,0 +1,111 @@
+# Runbook
+
+Everything here is on this machine and already verified. Follow the numbered
+steps; each one says what you should see and what to do if you do not.
+
+## 0. The server is already running
+
+    http://127.0.0.1:8765          bound to loopback only
+
+It is a single `wxapi.exe --state-dir state --port 8765 --verify` process. If you
+want to restart it from scratch:
+
+    scripts\run.ps1                            # build, print the QR, scan, then verify
+
+`--verify` means: the moment a login lands, run the read-only self check and send
+**one** text to 测试联系人. Nothing else sends anything.
+
+## 1. Scan
+
+The QR is a file, so it does not matter that the console has scrolled:
+
+    .wxapi\login-qr.png        the image to scan
+    .wxapi\login-link.txt      the same challenge as a link
+    http://127.0.0.1:8765/api/qr     the PNG as an HTTP response
+
+Scan it with WeChat. The device will show up as `Mia's MacBookPro` (or whatever
+`state\device-name.txt` holds) rather than `wxapi`.
+
+A challenge lives a few minutes; the server replaces it only when it expires, and
+keeps polling the last six, so a PNG up to ~18 minutes old still works.
+
+## 2. What the console says, step by step
+
+    [mmtls] server signature verified      线路通
+    登录链接 / login link: https://...     新挑战
+    已扫码，请在手机上点确认               你扫上了，等你确认
+    手机已确认授权                         确认了，开始换凭证
+
+Then the post-login block, which sends nothing until the end:
+
+    -- 只读自检 / read-only self check --
+    联系人明细: N 个
+    同步自检: ... 条命令, cursor ... 命令号分布 {...}
+    -- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
+      CDN 上传自检通过 / probe ok: {...}
+      SILK 编码自检 / encoder ok: N 字节 ...
+    ===== 自动验收 / automated verification =====
+    目标联系人 / target: 测试联系人 (wxid_...)
+    文本已发送并确认 / text accepted: id=... dest_ok=true client_id_ok=true
+
+If you see the last line, the whole chain works: contacts, sync, CDN upload, and
+a real message accepted by the server.
+
+## 3. If it stops somewhere
+
+| last line | meaning | do |
+| --- | --- | --- |
+| nothing new after the link | not scanned yet | rescan `login-qr.png` |
+| `已扫码` but never `已确认` | waiting on your phone | tap confirm in WeChat |
+| `secmanualauth returned -5` + `服务端说明` | credentials refused, and the service says why | read the message; rescanning gives fresh credentials |
+| `登录服务要求切换机房 / redirecting to ...` | normal, once | nothing, it retries by itself |
+| `服务端要求局域网校验` | normal risk proof | nothing, it is answered automatically |
+| `通讯录`/`同步`/`CDN` lines missing `通过` | that step failed, and the error is printed | send me that line |
+| `!! 通讯录里没找到 "测试联系人"` | name resolution missed | the count is printed; try the exact remark or wxid |
+
+Nothing is resent by itself: if the text fails, the login still succeeded and you
+can send again by hand.
+
+## 4. Sending by hand
+
+    curl -s http://127.0.0.1:8765/api/status
+    curl -s http://127.0.0.1:8765/api/contacts | jq '.[].display'   # a bare array
+    curl -s http://127.0.0.1:8765/api/chats | jq '.chats[] | {display, unread, last_text}'
+    curl -s -X POST http://127.0.0.1:8765/api/send/text \
+         -H 'content-type: application/json' \
+         -d '{"to":"测试联系人","text":"hello from wxapi"}'
+
+(`jq` is optional; the JSON is readable without it.)
+
+`to` takes a display name (tolerant matching), a remark, a nickname or a wxid -
+and after a sync, a wxid you have been chatting with. Ambiguous names print the
+candidates instead of guessing.
+
+Media, same shape:
+
+    curl -s -X POST http://127.0.0.1:8765/api/probe/image \
+         -H 'content-type: application/json' -d '{"path":"C:\\pics\\a.jpg"}'
+    curl -s -X POST http://127.0.0.1:8765/api/send/image \
+         -H 'content-type: application/json' -d '{"to":"测试联系人","path":"C:\\pics\\a.jpg"}'
+    curl -s -X POST http://127.0.0.1:8765/api/send/video \
+         -H 'content-type: application/json' -d '{"to":"测试联系人","path":"C:\\v\\a.mp4","seconds":5}'
+    curl -s -X POST http://127.0.0.1:8765/api/send/voice \
+         -H 'content-type: application/json' -d '{"to":"测试联系人","path":"C:\\a.silk","duration_ms":1200}'
+
+Voice wants SILK; a 16 kHz mono WAV is converted for you.
+
+## 5. Groups
+
+Once a person works, point the same endpoints at a room id (`...@chatroom`),
+which `/api/groups` lists. Nothing else changes - the mock covers that path too.
+
+## 6. Stopping
+
+Ctrl-C closes the server. The session is saved, so the next start renews it with
+`secautoauth` (no scan). If renewal ever fails it tries a phone push
+(`pushloginurl`), and only then a QR.
+
+After a restart the saved session is renewed on the way up - one request, no
+scan, no message - so `/api/status` reports `logged_in: true` without a QR. If
+that renewal ever fails the server says so and falls through to a phone push,
+then to a QR.
