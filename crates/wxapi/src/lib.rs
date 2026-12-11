@@ -752,7 +752,9 @@ pub async fn logout(State(app): State<App>) -> Json<Value> {
 
 /// Live feed of everything the sync loop stores: one SSE event per message.
 ///
-///     curl -N http://127.0.0.1:8765/api/events
+/// ```text
+/// curl -N http://127.0.0.1:8765/api/events
+/// ```
 ///
 /// The first event is `ready`; each message follows as `message` with the same
 /// fields as `GET /api/messages`. `lagged` means a slow reader missed events -

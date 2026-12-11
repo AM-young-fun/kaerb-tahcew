@@ -38,6 +38,27 @@ $wxapi = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
     -WorkingDirectory $root -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $dir "wxapi.out") -RedirectStandardError (Join-Path $dir "wxapi.err")
 
+# Subscribe to the event stream before the login completes, so whatever it pushes
+# is captured. A tiny python client because an SSE connection stays open.
+$sseScript = @'
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", 8767), timeout=90)
+s.sendall(b"GET /api/events HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")
+end = time.time() + 80
+while time.time() < end:
+    try:
+        data = s.recv(4096)
+    except Exception:
+        break
+    if not data:
+        break
+    sys.stdout.write(data.decode("utf-8", "replace"))
+    sys.stdout.flush()
+'@
+Set-Content -Path (Join-Path $dir "sse.py") -Value $sseScript -Encoding ascii
+$sse = Start-Process -FilePath "python" -ArgumentList (Join-Path $dir "sse.py") -PassThru -NoNewWindow `
+    -RedirectStandardOutput (Join-Path $dir "events.txt")
+
 # Wait for the first run to finish logging in (the mock approves after a few
 # polls) instead of guessing at a sleep, or the sends have not happened yet.
 $account = Join-Path $dir "state\account.json"
@@ -47,6 +68,8 @@ Start-Sleep -Seconds 12
 $out = Get-Content (Join-Path $dir "wxapi.out") -Raw
 $err = Get-Content (Join-Path $dir "wxapi.err") -Raw
 Stop-Process -Id $wxapi.Id -Force -ErrorAction SilentlyContinue
+Stop-Process -Id $sse.Id -Force -ErrorAction SilentlyContinue
+$events = Get-Content (Join-Path $dir "events.txt") -Raw
 
 Write-Host "`n===== rehearsal output ====="
 Get-Content (Join-Path $dir "wxapi.out") | ForEach-Object { $_ }
@@ -108,10 +131,12 @@ $checks = @{
     "the round trip confirmed" = "round trip"
     "the second start reused the session" = "saved session is alive"
     "a stale session renewed without a scan" = "renewed without a scan"
+    "the event stream said ready" = "event: ready"
+    "the event stream pushed a message" = '"type":"message"'
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
-$all = "$out`n$err`n$second`n$third`n$thirdErr"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

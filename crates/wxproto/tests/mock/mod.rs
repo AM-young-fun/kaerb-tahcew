@@ -70,6 +70,8 @@ pub struct State {
     pub sent_videos: usize,
     pub heartbeats: usize,
     pub renewals: usize,
+    /// Set once the sent text has been echoed back through a sync.
+    pub echoed_own: bool,
     /// Set when a renewal succeeded, and the session key it carried forward.
     pub renewed_ok: bool,
     pub renewed_key: Vec<u8>,
@@ -871,10 +873,27 @@ fn auth_reply(manual_auth: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
 }
 
 fn sync_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    // After a send, the next sync carries it back: that is what makes the sync
+    // loop raise an event, which the rehearsal asserts.
+    let (echo, mark) = {
+        let guard = mock.state.lock().unwrap();
+        let sent = guard.sent_text.last().cloned();
+        (
+            match (sent, guard.echoed_own) {
+                (Some(text), false) => Some(text),
+                _ => None,
+            },
+            guard.echoed_own,
+        )
+    };
+    eprintln!("mock: sync echo={} mark={}", echo.is_some(), mark);
+    if echo.is_some() && !mark {
+        mock.state.lock().unwrap().echoed_own = true;
+    }
     let mut state = mock.state.lock().unwrap();
     state.sync_calls += 1;
     let first = state.sync_calls == 1;
-    let command_id = if first { 5u64 } else { 51 };
+    let command_id = if first || echo.is_some() { 5u64 } else { 51 };
     let message = if first {
         p::message(&[
             p::uint(4, 1), // text
@@ -885,6 +904,17 @@ fn sync_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
             p::uint(9, 1_700_000_000),
             p::uint(12, 4242),
             p::uint(13, 7),
+        ])?
+    } else if let Some(text) = &echo {
+        p::message(&[
+            p::uint(4, 1), // text
+            p::bytes(2, &p::bytes(1, PEER.as_bytes())),
+            p::bytes(3, &p::bytes(1, OWN_USERNAME.as_bytes())),
+            p::bytes(5, &p::bytes(1, text.as_bytes())),
+            p::bytes(8, &p::buffer(&[])),
+            p::uint(9, 1_700_000_100),
+            p::uint(12, 5000),
+            p::uint(13, 8),
         ])?
     } else {
         p::message(&[

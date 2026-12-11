@@ -1,6 +1,6 @@
-设备名 / device name: Fiona's MacBook Pro
+设备名 / device name: Jason's Mac mini
 固定机房 / pinned hosts: 127.0.0.1 + 127.0.0.1
-设备标识 / device id: 6c303432…（UnifiedPCLinux x86_64，已随 state 目录固定）
+设备标识 / device id: 6c663531…（UnifiedPCLinux x86_64，已随 state 目录固定）
 HTTP API: http://127.0.0.1:8769
 发现已保存的登录态 wxid_mock_self / found a saved account, probing it
 自动续期成功，无需扫码 / renewed without a scan: uin=305419896
