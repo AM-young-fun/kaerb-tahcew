@@ -679,6 +679,21 @@ impl Client {
                 }
                 _ => ensure!(code == 0, "account authentication returned {code}"),
             }
+            // The reply carries the cookie the new session is actually bound
+            // to. Renewal has always adopted it; dropping it here left every
+            // later call presenting the pre-login cookie, which the service
+            // answers -13 (SESSION_REJECTED) even for CGIs that cannot return
+            // -13 themselves.
+            if !next_cookie.is_empty() {
+                if next_cookie != cookie {
+                    eprintln!(
+                        "[login] 登录回包下发了新的 cookie（{} -> {} 字节），已采用 / adopted the reply cookie",
+                        cookie.len(),
+                        next_cookie.len()
+                    );
+                    cookie = next_cookie;
+                }
+            }
             let (long_host, short_host) = self.hosts();
             let account = reduce_auth(
                 &reply,
@@ -946,7 +961,15 @@ impl Client {
         let reply = self
             .rpc(522, "/cgi-bin/micromsg-bin/newsendmsg", &request)
             .await?;
-        wire::decode_send(&reply, destination, client_id)
+        wire::decode_send(&reply, destination, client_id).map_err(|e| {
+            let head = &reply[..reply.len().min(96)];
+            eprintln!(
+                "[send] 回包解析失败 {e}；{} 字节，前 96: {}",
+                reply.len(),
+                hex::encode(head)
+            );
+            e
+        })
     }
 
     pub async fn logout(&self) -> Result<()> {
