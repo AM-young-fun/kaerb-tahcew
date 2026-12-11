@@ -31,6 +31,8 @@ messages to 张三 (text, image, video, voice), printing a receipt for each and
 finally confirming the conversation carries them. Nothing else is touched, so no
 group is reached by surprise; `/api/status` shows how far the phone got.
 
+`scripts\verify-all.ps1` runs every check in one go and prints a summary.
+
 Nothing needs a phone to be *proved*, either: `scripts\rehearse.ps1` drives a real
 release binary against the offline mock and checks twenty-one steps - a challenge,
 an approval, the credential exchange, the read-only self check, four sends by path

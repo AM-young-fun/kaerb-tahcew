@@ -8,6 +8,10 @@ smoke is 19 of 19 on a scratch database, the three live probes still behave
 as their claims say, and `wxapid`'s auth boundary is checked route by route.
 Nothing below is a claim older than that unless it says so.
 
+`scripts\verify-all.ps1` produces this line: it runs the lot - tests, clippy, the
+offline rehearsal, the daemon smoke and (unless `-SkipLive`) the three live probes -
+and exits non-zero on the first red. Seven checks, no phone, no message sent.
+
 Honest split, because "tests pass" and "the server accepted it" are different
 claims. Everything below is from this session on this machine.
 
