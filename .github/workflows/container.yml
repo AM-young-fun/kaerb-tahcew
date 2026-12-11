@@ -51,7 +51,13 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-# NOTE: this file lives in ci/ because the pushing token lacked the `workflow`
-# scope. To enable it:
-#   mkdir -p .github/workflows && git mv ci/container.yml .github/workflows/container.yml
+# This started in ci/ because the pushing token lacked the `workflow` scope; it has
+# since been moved here and is live, so a push to main publishes an image.
+#
+# The workflow's own `permissions: packages: write` is what authorises the push - no
+# secret to set. If an organisation policy narrows GITHUB_TOKEN anyway, widen it at
+# Settings -> Actions -> General -> Workflow permissions, or refresh the CLI token:
 #   gh auth refresh -h github.com -s workflow,write:packages
+#
+# The image is the one Dockerfile at the repository root; nothing is built here that
+# `docker build -t wxapid .` would not build.
