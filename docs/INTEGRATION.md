@@ -218,7 +218,18 @@ data: {"type":"message","peer":"wxid_abc","from":"wxid_abc","outgoing":false,
 
 ---
 
-## 5. 运维
+## 5. 排查
+
+| 现象 | 先看 |
+| --- | --- |
+| 启动即退出，提示 `refusing to listen on 0.0.0.0 without WXAPI_API_KEY` | 非回环地址必须给 key；只想本机试就 `WXAPI_BIND=127.0.0.1` |
+| `POST /v1/sessions` 返回 502 `unexpected MMTLS header` | 出网被中间设备改写。容器里遇到请检查宿主的代理/VPN/MTU，Linux 上可用 `--network host` 或把 docker0 MTU 调小 |
+| `POST /v1/sessions` 返回 502 `unexpected prelogin response policy` | 服务端回了另一个机房/版本，重试；持续出现请记录时间反馈 |
+| `status` 一直是 `pending` | 二维码没被扫；`login_link` 每几分钟会换，以最近一次为准 |
+| 消息接口 409 `session … is not bound yet` | 该会话还没完成绑定，先轮询 `GET /v1/sessions/{id}` |
+| 发送很慢 | CDN 上传慢：小图约 1 分钟、1 MB 视频可能近 10 分钟，调大调用方超时 |
+
+## 6. 运维
 
 - 重启不丢账号：凭证在 SQLite 里，进程起来会自动重连并继续同步。
 - 备份：拷 `WXAPI_DB`（连同 `-wal`/`-shm`）即可，里面是登录凭证，等同钥匙。
