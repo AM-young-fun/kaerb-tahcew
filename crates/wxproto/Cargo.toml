@@ -31,6 +31,9 @@ qrcode.workspace = true
 rqrr.workspace = true
 image.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [features]
 default = ["voice-silk"]
 # Compile the vendored SILK C codec so voice notes can be produced from WAV PCM.

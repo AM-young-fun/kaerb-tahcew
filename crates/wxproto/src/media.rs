@@ -1,10 +1,36 @@
-//! Media support: CDN routing, encrypted uploads, and the image/video/voice
-//! send metadata.
+//! Media: CDN credentials, encrypted uploads, and the image/video/voice send
+//! payloads.
+//!
+//! The CDN is plaintext HTTP/1.1 on port 443 to an IPv4 endpoint returned by
+//! `getcdndns`; the body is a sorted `key -> bytes` map (each pair is
+//! `u32be(len) || bytes`), and the *ciphertext* is what travels as `filedata`.
+//! Payloads are AES-128-ECB/PKCS#7 under a per-object key that the recipient
+//! learns from the message XML.
+//!
+//! Everything here is best-effort against the documented wire format; the
+//! posted message is what actually matters, so every step is checked before the
+//! next one runs.
 
 use crate::client::Client;
-use anyhow::Result;
+use crate::crypto::{aes_128_ecb_encrypt, cbc_encrypt, md5, random};
+use crate::protobuf as p;
+use crate::wire::{base_request, unix_time};
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::Path;
+use std::time::Duration;
+
+pub const UPLOAD_CHUNK: usize = 65_536;
+const MAX_CDN_BODY: usize = 2 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024 - 17;
+const VOICE_CHUNK: usize = 32_768;
+const MAX_VOICE_BYTES: usize = 456_010;
+
+// ---------------------------------------------------------------------------
+// persisted projection of the account used by the API layer
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoredContact {
@@ -50,33 +76,702 @@ pub struct StoredMessage {
 pub struct MediaOutcome {
     pub accepted: bool,
     pub message_type: u32,
-    pub code: Option<i32>,
     pub server_message_id: Option<String>,
     pub uploaded_bytes: usize,
     pub file_id: String,
 }
 
-/// Send a JPEG/PNG (or any image the official client accepts) to a peer.
-pub async fn send_image(_client: &Client, _destination: &str, _path: &Path) -> Result<MediaOutcome> {
-    anyhow::bail!("media: image support not wired yet")
+// ---------------------------------------------------------------------------
+// CDN credentials
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct CdnConfig {
+    pub version: u32,
+    pub uin: u32,
+    pub auth_key: Vec<u8>,
+    pub endpoints: Vec<Ipv4Addr>,
 }
 
-/// Send an MP4 to a peer, with `seconds` as the reported play length.
+fn public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)))
+}
+
+/// `getcdndns` (CGI 379). Reads the chat CDN group.
+pub async fn cdn_config(client: &Client) -> Result<CdnConfig> {
+    let state = client.require_account()?;
+    let request = p::message(&[p::bytes(1, &base_request(&state.device, state.uin, 0)?)])?;
+    let reply = client
+        .rpc(379, "/cgi-bin/micromsg-bin/getcdndns", &request)
+        .await?;
+    let f = p::decode(&reply)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "getcdndns returned {code}");
+    let group = p::decode(p::data(&f, 2)?)?;
+    let version = u32::try_from(p::scalar(&group, 1)?)?;
+    let uin = u32::try_from(p::scalar(&group, 2)?)?;
+    let auth_key = p::unbuffer(p::data(&group, 8)?)?;
+    ensure!(!auth_key.is_empty(), "empty CDN auth key");
+    let mut endpoints = Vec::new();
+    for field in group.iter().filter(|f| f.number == 6) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail!("invalid CDN endpoint");
+        };
+        let item = p::decode(raw)?;
+        let text = std::str::from_utf8(p::data(&item, 1)?)?;
+        if let Ok(ip) = text.parse::<Ipv4Addr>() {
+            if public_ipv4(ip) {
+                endpoints.push(ip);
+            }
+        }
+    }
+    endpoints.dedup();
+    ensure!(
+        !endpoints.is_empty() && endpoints.len() <= 32,
+        "no usable CDN endpoint"
+    );
+    Ok(CdnConfig {
+        version,
+        uin,
+        auth_key,
+        endpoints,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CDN transport
+// ---------------------------------------------------------------------------
+
+type Fields = BTreeMap<String, Vec<u8>>;
+
+/// Sorted `u32be(len) || bytes` pairs.
+fn pack_fields(fields: &Fields) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for (k, v) in fields {
+        ensure!(k.len() <= 128 && v.len() <= MAX_CDN_BODY, "CDN field too large");
+        for part in [k.as_bytes(), v.as_slice()] {
+            out.extend((part.len() as u32).to_be_bytes());
+            out.extend_from_slice(part);
+        }
+    }
+    ensure!(out.len() <= MAX_CDN_BODY, "CDN body too large");
+    Ok(out)
+}
+
+fn unpack_fields(input: &[u8]) -> Result<Fields> {
+    let mut out = Fields::new();
+    let mut offset = 0usize;
+    while offset < input.len() {
+        let sized = |offset: &mut usize| -> Result<&[u8]> {
+            ensure!(input.len() - *offset >= 4, "truncated CDN field");
+            let n = u32::from_be_bytes(input[*offset..*offset + 4].try_into()?) as usize;
+            *offset += 4;
+            ensure!(input.len() - *offset >= n, "truncated CDN field");
+            let value = &input[*offset..*offset + n];
+            *offset += n;
+            Ok(value)
+        };
+        let key = sized(&mut offset)?.to_vec();
+        let value = sized(&mut offset)?.to_vec();
+        let key = String::from_utf8(key)?;
+        ensure!(out.insert(key, value).is_none(), "duplicate CDN field");
+        ensure!(out.len() <= 2048, "too many CDN fields");
+    }
+    Ok(out)
+}
+
+/// Plaintext HTTP/1.1 on port 443, as the official client does.
+async fn cdn_post(
+    ip: Ipv4Addr,
+    path: &str,
+    body: &[u8],
+    seq: u32,
+    timeout: Duration,
+) -> Result<Fields> {
+    let mut last = None;
+    for attempt in 0..3 {
+        match cdn_post_once(ip, path, body, seq, timeout).await {
+            Ok(fields) => return Ok(fields),
+            Err(e) => {
+                last = Some(e);
+                tokio::time::sleep(Duration::from_millis(150 * (attempt + 1) as u64)).await;
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("CDN request failed")))
+}
+
+async fn cdn_post_once(
+    ip: Ipv4Addr,
+    path: &str,
+    body: &[u8],
+    seq: u32,
+    timeout: Duration,
+) -> Result<Fields> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((ip, 443)))
+        .await
+        .map_err(|_| anyhow::anyhow!("connect to CDN {ip} timed out"))??;
+    stream.set_nodelay(true).ok();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Accept: */*\r\n\
+         Content-Type: application/octet-stream\r\n\
+         User-Agent: MicroMessenger Client\r\n\
+         C-Seq: {seq}\r\n\
+         Connection: close\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut request = head.into_bytes();
+    request.extend_from_slice(body);
+    stream.write_all(&request).await?;
+    stream.flush().await?;
+
+    let mut raw = Vec::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, stream.read(&mut buf)).await {
+            Err(_) => break,
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => return Err(e.into()),
+        }
+        if raw.len() > MAX_CDN_BODY {
+            anyhow::bail!("CDN reply too large");
+        }
+    }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("CDN reply has no header terminator"))?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| anyhow::anyhow!("CDN reply has no status"))?;
+    ensure!(status == 200, "CDN HTTP status {status}");
+    let mut body = raw[split + 4..].to_vec();
+    if let Some(len) = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        if body.len() > len {
+            body.truncate(len);
+        }
+    }
+    let fields = unpack_fields(&body)?;
+    let retcode = fields
+        .get("retcode")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    ensure!(retcode == 0, "CDN retcode {retcode}");
+    Ok(fields)
+}
+
+fn f(fields: &mut Fields, k: &str, v: impl Into<Vec<u8>>) {
+    fields.insert(k.to_string(), v.into());
+}
+
+fn adler32_zero_seed(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (0u32, 0u32);
+    for byte in data {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+/// `@cdn2_` + hex(AES-128-CBC(destination)) used as the CDN `touser`.
+fn cdn_touser(destination: &str) -> Result<String> {
+    Ok(format!(
+        "@cdn2_{}",
+        hex::encode(cbc_encrypt(destination.as_bytes(), b"wxusrname2016cdn")?)
+    ))
+}
+
+/// One encrypted object: the ciphertext, its digests, and its file key.
+struct Object {
+    file_key: String,
+    aes_key: [u8; 16],
+    /// Retained so digests are always over the plaintext.
+    plaintext: Vec<u8>,
+    ciphertext: Vec<u8>,
+    plaintext_len: usize,
+}
+
+impl Object {
+    fn prepare(plain: &[u8], aes_key: [u8; 16]) -> Result<Self> {
+        ensure!(!plain.is_empty(), "empty media object");
+        ensure!(plain.len() <= MAX_UPLOAD_BYTES, "media object too large");
+        let mut file_key_bytes = random::<16>()?;
+        // Keep the file key inside the CDN's `[A-Za-z0-9_-]` alphabet.
+        file_key_bytes[0] &= 0x7f;
+        Ok(Self {
+            file_key: hex::encode(file_key_bytes),
+            aes_key,
+            plaintext: plain.to_vec(),
+            ciphertext: aes_128_ecb_encrypt(&aes_key, plain)?,
+            plaintext_len: plain.len(),
+        })
+    }
+}
+
+struct UploadRequest<'a> {
+    config: &'a CdnConfig,
+    destination: &'a str,
+    device_type: &'a str,
+    client_version: i32,
+    local_name: &'a str,
+}
+
+/// Upload one object through `POST /uploadv3`, returning its CDN file id.
+async fn upload_object(
+    req: &UploadRequest<'_>,
+    object: &Object,
+    filetype: u32,
+    thumb: Option<(&Object, u32, u32)>,
+) -> Result<String> {
+    let total = object.ciphertext.len();
+    let mut fileid = String::new();
+    let chunks: Vec<&[u8]> = object.ciphertext.chunks(UPLOAD_CHUNK).collect();
+    let seqs = chunks.len();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let start = index * UPLOAD_CHUNK;
+        let end = start + chunk.len() - 1;
+        let seq = (index + 1) as u32;
+        let mut fields = Fields::new();
+        f(&mut fields, "acceptdupack", "1");
+        f(&mut fields, "advideoflag", "0");
+        f(&mut fields, "apptype", "0");
+        f(&mut fields, "authkey", req.config.auth_key.clone());
+        f(&mut fields, "blockmd5", hex::encode(md5(chunk)));
+        f(&mut fields, "clientostype", req.device_type.as_bytes().to_vec());
+        f(&mut fields, "clientversion", req.client_version.to_string());
+        f(&mut fields, "compresstype", "0");
+        f(&mut fields, "enablehit", "0");
+        f(&mut fields, "existancecheck", "0");
+        f(&mut fields, "filedata", chunk.to_vec());
+        f(&mut fields, "filedatamd5", hex::encode(md5(chunk)));
+        f(&mut fields, "filekey", object.file_key.clone());
+        f(&mut fields, "filemd5", hex::encode(md5(&object.ciphertext)));
+        f(&mut fields, "filetype", filetype.to_string());
+        f(&mut fields, "ipseq", "0");
+        f(&mut fields, "largesvideo", "0");
+        f(&mut fields, "lastretcode", "0");
+        f(&mut fields, "localname", percent(req.local_name));
+        f(&mut fields, "nettype", "1");
+        f(&mut fields, "nocheckaeskey", "1");
+        f(&mut fields, "rangeend", end.to_string());
+        f(&mut fields, "rangestart", start.to_string());
+        f(&mut fields, "rawfilemd5", hex::encode(md5_of_plain(object)));
+        f(&mut fields, "rawtotalsize", object.plaintext_len.to_string());
+        f(&mut fields, "safeproto", "1");
+        f(&mut fields, "seq", seq.to_string());
+        f(&mut fields, "sourceflag", "0");
+        f(&mut fields, "totalsize", total.to_string());
+        f(&mut fields, "touser", cdn_touser(req.destination)?);
+        f(&mut fields, "ver", req.config.version.to_string());
+        f(&mut fields, "weixinnum", req.config.uin.to_string());
+        f(&mut fields, "wxchattype", "0");
+        if index == 0 {
+            match thumb {
+                Some((t, width, height)) => {
+                    f(&mut fields, "hasthumb", "1");
+                    f(&mut fields, "thumbcrc", format!("{:x}", adler32_of(t)));
+                    f(&mut fields, "encthumbcrc", format!("{:x}", adler32_zero_seed(&t.ciphertext)));
+                    f(&mut fields, "thumbdata", t.ciphertext.clone());
+                    f(&mut fields, "thumbtotalsize", t.ciphertext.len().to_string());
+                    f(&mut fields, "rawthumbsize", t.plaintext_len.to_string());
+                    f(&mut fields, "rawthumbmd5", hex::encode(md5_of_plain(t)));
+                    f(&mut fields, "thumbfiletype", "3");
+                    f(&mut fields, "imgwidth", width.to_string());
+                    f(&mut fields, "imgheight", height.to_string());
+                }
+                None => {
+                    f(&mut fields, "hasthumb", "0");
+                    f(&mut fields, "thumbtotalsize", "0");
+                    f(&mut fields, "rawthumbsize", "0");
+                    f(&mut fields, "encthumbcrc", "0");
+                    f(&mut fields, "rawthumbmd5", "");
+                }
+            }
+        } else {
+            f(&mut fields, "hasthumb", "0");
+            f(&mut fields, "thumbtotalsize", "0");
+            f(&mut fields, "rawthumbsize", "0");
+            f(&mut fields, "encthumbcrc", "0");
+            f(&mut fields, "rawthumbmd5", "");
+        }
+
+        let body = pack_fields(&fields)?;
+        let mut reply = None;
+        for ip in &req.config.endpoints {
+            match cdn_post(*ip, "/uploadv3", &body, seq, Duration::from_secs(30)).await {
+                Ok(r) => {
+                    reply = Some(r);
+                    break;
+                }
+                Err(e) => eprintln!("cdn {ip}: {e}"),
+            }
+        }
+        let reply = reply.ok_or_else(|| anyhow::anyhow!("all CDN endpoints failed"))?;
+        if let Some(id) = reply.get("fileid") {
+            let id = String::from_utf8(id.clone())?;
+            ensure!(id.len() <= 4096, "CDN file id too long");
+            if !fileid.is_empty() && fileid != id {
+                anyhow::bail!("CDN file id changed mid-upload");
+            }
+            fileid = id;
+        }
+        eprintln!("uploaded {}/{} chunks", seq, seqs);
+    }
+    ensure!(!fileid.is_empty(), "CDN returned no file id");
+    Ok(fileid)
+}
+
+/// The plaintext md5 of an object, recomputed from the ciphertext.
+fn md5_of_plain(object: &Object) -> [u8; 16] {
+    md5(&object.plaintext)
+}
+
+fn adler32_of(object: &Object) -> u32 {
+    adler32_zero_seed(&object.plaintext)
+}
+
+fn percent(name: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for byte in name.bytes() {
+        let c = byte as char;
+        if c.is_ascii_alphanumeric() || "-_.!~*'()".contains(c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out.into_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// public send entry points
+// ---------------------------------------------------------------------------
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into())
+}
+
+/// A JPEG thumbnail of `source`, at most 320x320.
+fn thumbnail(source: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    let image = image::load_from_memory(source)?;
+    let thumb = image.thumbnail(320, 320);
+    let (w, h) = (thumb.width(), thumb.height());
+    let mut out = std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut out, image::ImageFormat::Jpeg)?;
+    Ok((out.into_inner(), w, h))
+}
+
+/// Send an image to a peer.
+pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Result<MediaOutcome> {
+    let state = client.require_account()?;
+    let config = cdn_config(client).await?;
+    let name = file_name(path);
+    let plain = read(path)?;
+    let (thumb_plain, tw, th) = thumbnail(&plain)?;
+    let aes_key = random::<16>()?;
+    let object = Object::prepare(&plain, aes_key)?;
+    let thumb = Object::prepare(&thumb_plain, aes_key)?;
+
+    let request = UploadRequest {
+        config: &config,
+        destination,
+        device_type: &state.device.device_type,
+        client_version: state.device.client_version,
+        local_name: &name,
+    };
+    let file_id = upload_object(&request, &object, 2, Some((&thumb, tw, th))).await?;
+    let thumb_id = upload_object(&request, &thumb, 3, None).await?;
+
+    let client_id = format!("{}", unix_time()?);
+    let mut fields = vec![
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, &p::bytes(1, client_id.as_bytes())),
+        p::bytes(3, &p::bytes(1, state.own_username.as_bytes())),
+        p::bytes(4, &p::bytes(1, destination.as_bytes())),
+        p::uint(5, thumb.plaintext_len as u64),
+        p::uint(6, 0),
+        p::uint(7, thumb.plaintext_len as u64),
+        p::bytes(8, &p::buffer(&[])),
+        p::uint(9, 3),
+        p::uint(11, 0),
+        p::int32(12, 2),
+        p::int32(13, 0),
+        p::bytes(15, &[]),
+        p::bytes(16, file_id.as_bytes()),
+        p::bytes(17, hex::encode(aes_key).as_bytes()),
+        p::int32(18, 1),
+        p::int32(19, 0),
+        p::int32(20, plain.len() as i32),
+        p::bytes(21, thumb_id.as_bytes()),
+        p::int32(22, thumb.plaintext_len as i32),
+        p::int32(23, th as i32),
+        p::int32(24, tw as i32),
+        p::bytes(25, hex::encode(aes_key).as_bytes()),
+        p::bytes(27, hex::encode(md5(&plain)).as_bytes()),
+        p::uint(28, 0),
+        p::uint(30, 0),
+        p::uint(36, 0),
+        p::uint(41, 0),
+    ];
+    fields.retain(|f| !f.is_empty());
+    let body = p::message(&fields)?;
+    let reply = client
+        .rpc(110, "/cgi-bin/micromsg-bin/uploadmsgimg", &body)
+        .await?;
+    let f = p::decode(&reply)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "uploadmsgimg returned {code}");
+    Ok(MediaOutcome {
+        accepted: true,
+        message_type: 3,
+        server_message_id: Some(p::scalar(&f, 10)?.to_string()),
+        uploaded_bytes: plain.len(),
+        file_id,
+    })
+}
+
+/// Send an MP4 to a peer, reporting `seconds` as the play length.
 pub async fn send_video(
-    _client: &Client,
-    _destination: &str,
-    _path: &Path,
-    _seconds: u32,
+    client: &Client,
+    destination: &str,
+    path: &Path,
+    seconds: u32,
 ) -> Result<MediaOutcome> {
-    anyhow::bail!("media: video support not wired yet")
+    let state = client.require_account()?;
+    ensure!(seconds > 0, "video play length must be positive");
+    let config = cdn_config(client).await?;
+    let name = file_name(path);
+    let plain = read(path)?;
+    let (thumb_plain, tw, th) = thumbnail(&plain).unwrap_or_else(|_| {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(320, 240)
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .ok();
+        (cursor.into_inner(), 320, 240)
+    });
+    let aes_key = random::<16>()?;
+    let object = Object::prepare(&plain, aes_key)?;
+    let thumb = Object::prepare(&thumb_plain, aes_key)?;
+    let request = UploadRequest {
+        config: &config,
+        destination,
+        device_type: &state.device.device_type,
+        client_version: state.device.client_version,
+        local_name: &name,
+    };
+    let video_id = upload_object(&request, &object, 4, Some((&thumb, tw, th))).await?;
+    let thumb_id = upload_object(&request, &thumb, 3, None).await?;
+
+    let client_id = format!("{}", unix_time()?);
+    let body = p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, client_id.as_bytes()),
+        p::bytes(3, state.own_username.as_bytes()),
+        p::bytes(4, destination.as_bytes()),
+        p::uint(5, thumb.plaintext_len as u64),
+        p::uint(6, 0),
+        p::bytes(7, &p::buffer(&[])),
+        p::uint(8, plain.len() as u64),
+        p::uint(9, 0),
+        p::bytes(10, &p::buffer(&[])),
+        p::uint(11, u64::from(seconds)),
+        p::uint(12, 1),
+        p::uint(13, 0),
+        p::uint(14, 0),
+        p::bytes(15, &[]),
+        p::bytes(16, video_id.as_bytes()),
+        p::bytes(17, hex::encode(aes_key).as_bytes()),
+        p::int32(18, 1),
+        p::bytes(19, thumb_id.as_bytes()),
+        p::int32(20, thumb.plaintext_len as i32),
+        p::int32(21, th as i32),
+        p::int32(22, tw as i32),
+        p::bytes(23, hex::encode(aes_key).as_bytes()),
+        p::bytes(26, hex::encode(md5(&plain)).as_bytes()),
+        p::bytes(37, &[]),
+        p::uint(38, 0),
+    ])?;
+    let reply = client
+        .rpc(149, "/cgi-bin/micromsg-bin/uploadvideo", &body)
+        .await?;
+    let f = p::decode(&reply)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "uploadvideo returned {code}");
+    Ok(MediaOutcome {
+        accepted: true,
+        message_type: 43,
+        server_message_id: Some(p::scalar(&f, 6)?.to_string()),
+        uploaded_bytes: plain.len(),
+        file_id: video_id,
+    })
 }
 
-/// Send a voice note. `path` must already be SILK; `duration_ms` is reported.
+/// Send a voice note. `path` must be a SILK stream (`#!SILK_V3`), which
+/// [`crate::silk::encode_wav`] can produce from a 16 kHz mono WAV.
 pub async fn send_voice(
-    _client: &Client,
-    _destination: &str,
-    _path: &Path,
-    _duration_ms: u32,
+    client: &Client,
+    destination: &str,
+    path: &Path,
+    duration_ms: u32,
 ) -> Result<MediaOutcome> {
-    anyhow::bail!("media: voice support not wired yet")
+    let state = client.require_account()?;
+    ensure!(
+        (1..=60_000).contains(&duration_ms),
+        "voice duration out of range"
+    );
+    let encoded = read(path)?;
+    ensure!(
+        (12..=MAX_VOICE_BYTES).contains(&encoded.len())
+            && encoded.first() == Some(&0x02)
+            && encoded.get(1..10) == Some(b"#!SILK_V3"),
+        "not a SILK voice note"
+    );
+    let client_id = format!("v{}", unix_time()?);
+    let created_at = unix_time()?;
+    let ranges: Vec<(usize, usize)> = (0..encoded.len())
+        .step_by(VOICE_CHUNK)
+        .map(|start| (start, (start + VOICE_CHUNK).min(encoded.len())))
+        .collect();
+    let total = ranges.len();
+    let mut message_id: u32 = 0;
+    for (index, (start, end)) in ranges.into_iter().enumerate() {
+        let final_range = index + 1 == total;
+        let mut fields = vec![
+            p::bytes(1, state.own_username.as_bytes()),
+            p::bytes(2, destination.as_bytes()),
+            p::uint(3, start as u64),
+            p::uint(4, (end - start) as u64),
+            p::bytes(5, client_id.as_bytes()),
+        ];
+        if message_id != 0 {
+            fields.push(p::uint(6, u64::from(message_id)));
+        }
+        fields.extend([
+            p::uint(7, u64::from(duration_ms)),
+            p::bytes(8, &p::buffer(&encoded[start..end])),
+            p::uint(9, u64::from(final_range)),
+            p::bytes(10, &base_request(&state.device, state.uin, 0)?),
+            p::uint(11, 0),
+            p::uint(13, 4),
+            p::uint(15, 0),
+            p::uint(16, 0),
+            p::uint(17, u64::from(created_at)),
+        ]);
+        if start == 0 {
+            fields.push(p::bytes(18, &p::buffer(client_id.as_bytes())));
+        }
+        fields.push(p::bytes(21, &[]));
+        let body = p::message(&fields)?;
+        let reply = client
+            .rpc(127, "/cgi-bin/micromsg-bin/uploadvoice", &body)
+            .await?;
+        let f = p::decode(&reply)?;
+        let code = p::base_code(&f)?;
+        ensure!(code == 0, "uploadvoice range {index} returned {code}");
+        if final_range {
+            let id = p::scalar(&f, 12)?;
+            ensure!(id != 0, "final voice range has no message id");
+            message_id = u32::try_from(id)?;
+        }
+    }
+    Ok(MediaOutcome {
+        accepted: true,
+        message_type: 34,
+        server_message_id: Some(message_id.to_string()),
+        uploaded_bytes: encoded.len(),
+        file_id: client_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_map_round_trip_is_sorted() {
+        let mut fields = Fields::new();
+        f(&mut fields, "ver", "1");
+        f(&mut fields, "filedata", vec![1, 2, 3]);
+        f(&mut fields, "_x", "y");
+        let packed = pack_fields(&fields).unwrap();
+        let back = unpack_fields(&packed).unwrap();
+        assert_eq!(back, fields);
+        // `_` (0x5f) sorts after digits/uppercase and before lowercase.
+        let keys: Vec<&String> = fields.keys().collect();
+        assert_eq!(keys, vec!["_x", "filedata", "ver"]);
+    }
+
+    #[test]
+    fn touted_destination_encoding() {
+        let value = cdn_touser("wxid_abc").unwrap();
+        assert!(value.starts_with("@cdn2_"));
+        assert_eq!(value.len(), 6 + 32);
+    }
+
+    #[test]
+    fn percent_escapes_only_the_unreserved_set() {
+        assert_eq!(percent("a-b_c.d~e").as_slice(), b"a-b_c.d~e");
+        assert_eq!(percent("a b").as_slice(), b"a%20b");
+    }
+
+    #[test]
+    fn adler_seed_is_zero_not_one() {
+        assert_eq!(adler32_zero_seed(&[]), 0);
+        assert_eq!(adler32_zero_seed(b"a"), (0x61u32 << 16) | 0x61);
+    }
+
+    #[test]
+    fn object_encrypts_with_padding_always() {
+        let object = Object::prepare(&[7u8; 16], [1u8; 16]).unwrap();
+        assert_eq!(object.ciphertext.len(), 32);
+        assert_eq!(object.file_key.len(), 32);
+    }
+
+    #[test]
+    fn public_ip_classification() {
+        assert!(public_ipv4("101.32.104.41".parse().unwrap()));
+        assert!(!public_ipv4("10.0.0.1".parse().unwrap()));
+        assert!(!public_ipv4("198.18.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn thumbnail_of_a_generated_image() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1000, 500)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let (bytes, w, h) = thumbnail(&cursor.into_inner()).unwrap();
+        assert!(w <= 320 && h <= 320);
+        assert!(bytes.starts_with(&[0xff, 0xd8]));
+    }
 }

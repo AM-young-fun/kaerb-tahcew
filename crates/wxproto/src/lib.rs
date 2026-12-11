@@ -39,7 +39,8 @@
 //! * The client profile advertises `UnifiedPCLinux x86_64` with the
 //!   `client_version` word of WeChat 4.1.13.26.
 
-#![forbid(unsafe_code)]
+// The only `unsafe` is the SILK C codec's FFI boundary (`silk.rs`).
+#![deny(unsafe_code)]
 
 pub mod business;
 pub mod client;
@@ -49,6 +50,7 @@ pub mod mmtls;
 pub mod notice;
 pub mod protobuf;
 pub mod qr;
+pub mod silk;
 pub mod store;
 pub mod wire;
 
