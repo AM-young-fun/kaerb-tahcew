@@ -247,6 +247,51 @@ pub fn manual_auth(
     p::message(&[p::bytes(1, &rsa), p::bytes(2, &aes)])
 }
 
+/// `pushloginurl` (CGI 654): ask the service to push a login confirmation to the
+/// phone, so a later run needs no QR image at all. Needs a previous account's
+/// `auto_auth_key`; the client RSA key appears only here.
+pub fn push_login(
+    profile: &DeviceProfile,
+    username: &str,
+    token: &[u8],
+    public_key_pem: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(
+        !token.is_empty() && token.len() <= 1024 * 1024,
+        "missing saved auto-auth token"
+    );
+    ensure!(
+        !public_key_pem.is_empty() && public_key_pem.len() <= 64 * 1024,
+        "invalid client RSA key"
+    );
+    p::message(&[
+        p::bytes(1, &base_request(profile, 0, 0)?),
+        p::bytes(2, text(username, 128, false)?),
+        p::bytes(4, &crate::crypto::random::<32>()?),
+        p::bytes(5, &p::buffer(&crate::crypto::random::<16>()?)),
+        p::uint(6, 3),
+        p::bytes(8, &p::buffer(token)),
+        p::bytes(10, &p::buffer(public_key_pem)),
+        p::uint(12, 1),
+        p::bytes(13, b"en"),
+        p::uint(14, 0),
+        p::uint(15, 0),
+    ])
+}
+
+/// Reply of [`push_login`]: the `(identifier, notify_key)` pair to poll with
+/// `checkloginqrcode`, exactly as a QR challenge would be.
+pub fn decode_push(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "pushloginurl returned {code}");
+    let identifier = p::data(&f, 2)?.to_vec();
+    ensure!(identifier.len() == 20, "unexpected pushed identifier length");
+    let notify_key = p::unbuffer(p::data(&f, 3)?)?;
+    ensure!(notify_key.len() == 16, "unexpected pushed notify key length");
+    Ok((identifier, notify_key))
+}
+
 /// `secautoauth` (CGI 763): renew a saved session from the `auto_auth_key` the
 /// original auth handed back, with no phone involvement.
 pub fn auto_auth(state: &AccountState, point: &[u8], computer_name: &str) -> Result<Vec<u8>> {
@@ -1154,6 +1199,45 @@ mod tests {
 
     /// The three documented tails, for cursor `{1:{1:11, 2:7}}` and message
     /// cursor `b"k"` - quoted so the encoder is byte-exact.
+    #[test]
+    fn push_login_shape_and_reply() {
+        let device = DeviceProfile::generate().unwrap();
+        let request = push_login(&device, "me", b"token", b"-----BEGIN PUBLIC KEY-----").unwrap();
+        let f = p::decode(&request).unwrap();
+        assert!(p::data(&f, 1).unwrap().len() > 4);
+        assert_eq!(p::data(&f, 2).unwrap(), b"me");
+        assert_eq!(p::data(&f, 4).unwrap().len(), 32);
+        assert!(!p::data(&f, 5).unwrap().is_empty());
+        assert_eq!(p::scalar(&f, 6).unwrap(), 3);
+        assert_eq!(p::unbuffer(p::data(&f, 8).unwrap()).unwrap(), b"token");
+        assert_eq!(
+            p::unbuffer(p::data(&f, 10).unwrap()).unwrap(),
+            b"-----BEGIN PUBLIC KEY-----"
+        );
+        assert_eq!(p::scalar(&f, 12).unwrap(), 1);
+        assert_eq!(p::data(&f, 13).unwrap(), b"en");
+        assert_eq!(p::scalar(&f, 14).unwrap(), 0);
+        assert_eq!(p::scalar(&f, 15).unwrap(), 0);
+
+        let reply = p::message(&[
+            p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+            p::bytes(2, &[7u8; 20]),
+            p::bytes(3, &p::buffer(&[9u8; 16])),
+        ])
+        .unwrap();
+        let (identifier, notify_key) = decode_push(&reply).unwrap();
+        assert_eq!(identifier, vec![7u8; 20]);
+        assert_eq!(notify_key, vec![9u8; 16]);
+        // wrong lengths must be rejected, not silently accepted
+        let bad = p::message(&[
+            p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+            p::bytes(2, &[7u8; 19]),
+            p::bytes(3, &p::buffer(&[9u8; 16])),
+        ])
+        .unwrap();
+        assert!(decode_push(&bad).is_err());
+    }
+
     #[test]
     fn contact_sync_tail_known_answers() {
         // The documented cursor is `{1: {1: 11, 2: 7}}`.
