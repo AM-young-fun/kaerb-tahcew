@@ -430,6 +430,79 @@ pub fn decode_add_message(input: &[u8], own_username: &str) -> Result<AddMessage
     })
 }
 
+/// A conversation read-control carried by a `Type 51` AddMsg.
+///
+/// Without this the unread count only ever goes up. The document shape is
+/// strict: exactly one `<op>` with an `id`, a `<username>`, a `<name>` of
+/// `lastMessage`, and an `<arg>` holding canonical JSON numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadControl {
+    /// The conversation the control is about.
+    pub peer: String,
+    /// `2` = entry read, `5` = exit read (both clear unread), `1` = full record.
+    pub op: u32,
+    pub server_message_id: u64,
+    pub create_time: u64,
+}
+
+fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    Some(&xml[start..end])
+}
+
+fn attribute<'a>(tag_slice: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=\"");
+    let start = tag_slice.find(&needle)? + needle.len();
+    let end = start + tag_slice[start..].find('"')?;
+    Some(&tag_slice[start..end])
+}
+
+fn json_number(arg: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":\"");
+    let start = arg.find(&needle)? + needle.len();
+    let digits: String = arg[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Decode a `Type 51` content. `None` means "not a read control we understand".
+pub fn parse_read_control(content: &[u8]) -> Option<ReadControl> {
+    let xml = std::str::from_utf8(content).ok()?;
+    // Strictly one `<op>` element.
+    if xml.matches("<op ").count() != 1 || xml.contains("<op>") {
+        return None;
+    }
+    let op_start = xml.find("<op ")?;
+    let op_end = op_start + xml[op_start..].find('>')? + 1;
+    let op_tag = &xml[op_start..op_end];
+    if !op_tag.ends_with("/>") && !op_tag.ends_with('>') {
+        return None;
+    }
+    let op = attribute(op_tag, "id")?.parse().ok()?;
+    let peer = element(xml, "username")?.to_string();
+    if peer.is_empty() || element(xml, "name")? != "lastMessage" {
+        return None;
+    }
+    let arg = element(xml, "arg")?;
+    let server_message_id = json_number(arg, "messageSvrId")?;
+    let create_time = json_number(arg, "MsgCreateTime")?;
+    if server_message_id == 0 || create_time == 0 {
+        return None;
+    }
+    Some(ReadControl {
+        peer,
+        op,
+        server_message_id,
+        create_time,
+    })
+}
+
 pub struct Heartbeat {
     pub next_interval: u32,
     pub selector: u32,
@@ -994,6 +1067,31 @@ mod tests {
         .unwrap();
         assert_eq!(decode_lan(&reply).unwrap(), "synthetic-token");
         assert!(lan_request(&device, b"id", &[]).is_err());
+    }
+
+    #[test]
+    fn read_control_parsing() {
+        let content = br#"<msg><op id="5"><username>peer</username><name>lastMessage</name><arg>{"messageSvrId":"123","MsgCreateTime":"456"}</arg></op></msg>"#;
+        let control = parse_read_control(content).unwrap();
+        assert_eq!(control.op, 5);
+        assert_eq!(control.peer, "peer");
+        assert_eq!(control.server_message_id, 123);
+        assert_eq!(control.create_time, 456);
+        assert_eq!(
+            parse_read_control(br#"<msg><op id="2"><username>a</username><name>lastMessage</name><arg>{"messageSvrId":"1","MsgCreateTime":"2"}</arg></op></msg>"#)
+                .unwrap()
+                .op,
+            2
+        );
+        // Not a read control.
+        for bad in [
+            &b"hello"[..],
+            br#"<msg><op id="1"><username>a</username><name>other</name><arg>{"messageSvrId":"1","MsgCreateTime":"2"}</arg></op></msg>"#,
+            br#"<msg><op id="1"><username>a</username><name>lastMessage</name><arg>{"messageSvrId":"0","MsgCreateTime":"2"}</arg></op></msg>"#,
+            br#"<msg><op id="1"><username>a</username><op id="2"><username>b</username><name>lastMessage</name><arg>{"messageSvrId":"1","MsgCreateTime":"2"}</arg></op></msg>"#,
+        ] {
+            assert!(parse_read_control(bad).is_none(), "{:?}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]

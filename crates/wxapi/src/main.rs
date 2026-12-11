@@ -86,6 +86,23 @@ impl LocalState {
     /// Fold newly synced messages into the session list.
     fn ingest(&mut self, messages: &[wxproto::wire::AddMessage]) {
         for message in messages {
+            // A Type 51 control is not a message: it says the *other* side read
+            // this conversation, and is the only thing that clears unread.
+            if message.message_type == 51 {
+                if let Some(control) = wxproto::wire::parse_read_control(&message.content) {
+                    let thread = if control.peer.is_empty() {
+                        message.to.clone()
+                    } else {
+                        control.peer.clone()
+                    };
+                    if control.op == 2 || control.op == 5 {
+                        if let Some(chat) = self.chats.iter_mut().find(|c| c.peer == thread) {
+                            chat.unread = 0;
+                        }
+                    }
+                    continue;
+                }
+            }
             let peer = message.peer.clone();
             let is_group = wxproto::wire::is_group_id(&peer);
             let text = describe(message);
@@ -164,6 +181,7 @@ fn describe(message: &wxproto::wire::AddMessage) -> String {
         43 => "[视频]".into(),
         47 => "[表情]".into(),
         49 => "[链接/文件]".into(),
+        51 => "[已读回执]".into(),
         10000 => "[系统消息]".into(),
         other => format!("[type {other}]"),
     }
@@ -1063,6 +1081,7 @@ async fn sync_loop(client: Client, state: Arc<Mutex<LocalState>>, store: Account
     let mut interval = Duration::from_secs(8);
     let mut first = true;
     loop {
+        tokio::time::sleep(interval).await;
         let cursor = state.lock().unwrap().cursor.clone();
         match client.sync_all(&cursor, 8).await {
             Ok((messages, cursor)) => {
@@ -1083,7 +1102,6 @@ async fn sync_loop(client: Client, state: Arc<Mutex<LocalState>>, store: Account
                 interval = Duration::from_secs(20);
             }
         }
-        tokio::time::sleep(interval).await;
     }
 }
 
