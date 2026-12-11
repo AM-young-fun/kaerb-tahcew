@@ -44,6 +44,7 @@ Then the post-login block, which sends nothing until the end:
     -- 只读自检 / read-only self check --
     联系人明细: N 个
     同步自检: ... 条命令, cursor ... 命令号分布 {...}
+    心跳自检 / heartbeat ok: 服务端建议间隔 Ns, selector N（我们目前每 8s 同步一次）
     -- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
       CDN 上传自检通过 / probe ok: {...}
       SILK 编码自检 / encoder ok: N 字节 ...
@@ -53,9 +54,12 @@ Then the post-login block, which sends nothing until the end:
     图片已发送并确认 / image accepted: id=...
     视频已发送并确认 / video accepted: id=... (取自 ...)
     语音已发送并确认 / voice accepted: id=...
+    闭环确认 / round trip: 会话里已有该对象 (unread=0, is_group=false, last="…")
 
-If you see the last line, the whole chain works: contacts, sync, CDN upload, and
-a real message accepted by the server.
+If you see the round trip line, the whole chain works: contacts, sync, the CDN
+upload, and messages the conversation actually carries. The round trip only
+confirms; if it says the row is not there yet, the service simply relayed it on a
+later sync.
 
 ## 3. If it stops somewhere
 
@@ -68,9 +72,16 @@ a real message accepted by the server.
 | `服务端要求局域网校验` | normal risk proof | nothing, it is answered automatically |
 | `通讯录`/`同步`/`CDN` lines missing `通过` | that step failed, and the error is printed | send me that line |
 | `!! 通讯录里没找到 "张三"` | name resolution missed | the count is printed; try the exact remark or wxid |
+| `换凭证失败（第 N 次）` | the exchange failed, and it retries in place | nothing for N < 3; at 3 the approval is on disk, so a restart retries without a new scan |
+| `[lan] 已上报 192.168.x.x:80xx` | normal LAN proof, with a port that is really bound | nothing. If the phone cannot reach it, the flow continues anyway |
+| `contactsync 返回空，回退到 initcontact 遍历` | normal fallback, but slower | nothing; it prints progress every 50 batches |
+| `!! 文本被拒` / `!! 图片被拒` | the server answered, but not with an acceptance | the receipt is printed; send by hand to retry |
+| `接管了别处写入的会话` | another copy of the binary logged in first | nothing, this process adopted it (and sent nothing) |
 
-Nothing is resent by itself: if the text fails, the login still succeeded and you
-can send again by hand.
+A *prelogin* call (challenge, poll, credential exchange) retries once on a
+transport hiccup. An *authenticated* call does not: a resent media range could put
+a second copy in front of the contact. So if a send fails, send it again by hand
+rather than expecting the process to.
 
 ## 4. Sending by hand
 
