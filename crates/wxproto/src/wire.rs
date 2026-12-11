@@ -823,6 +823,24 @@ pub struct Contact {
     pub large_avatar_url: Option<String>,
 }
 
+/// Read one LEB128 varint, returning the value and what follows.
+fn read_varint(mut cursor: &[u8]) -> Result<(u64, &[u8])> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let Some((byte, rest)) = cursor.split_first() else {
+            bail!("truncated packed varint");
+        };
+        value |= u64::from(byte & 0x7f) << shift;
+        cursor = rest;
+        if byte & 0x80 == 0 {
+            return Ok((value, cursor));
+        }
+        shift += 7;
+        ensure!(shift < 64, "oversized packed varint");
+    }
+}
+
 fn raw_text(bytes: &[u8]) -> Result<String> {
     Ok(std::str::from_utf8(bytes)?.to_string())
 }
@@ -882,13 +900,72 @@ pub fn decode_contacts(input: &[u8], requested: &[String]) -> Result<Vec<Contact
     let f = p::decode(input)?;
     let code = p::base_code(&f)?;
     ensure!(code == 0, "contact service returned {code}");
+
+    let slots: Vec<&[u8]> = f
+        .iter()
+        .filter(|field| field.number == 3)
+        .map(|field| match &field.value {
+            p::Value::Bytes(raw) => Ok(raw.as_slice()),
+            _ => bail!("invalid contact slot"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // The declared count has to agree with the slots, and can never exceed what
+    // was asked for.
+    if let Some(p::Value::Varint(declared)) = p::optional(&f, 2)? {
+        ensure!(
+            *declared as usize == slots.len(),
+            "contact reply declares {declared} slots but carries {}",
+            slots.len()
+        );
+        ensure!(
+            requested.is_empty() || *declared as usize <= requested.len(),
+            "contact reply declares more slots than were requested"
+        );
+    }
+
+    // Per-slot result codes, either as repeated varints or one packed blob; when
+    // present they must align with the request, because the placeholder rule
+    // below is indexed by them.
+    let mut results: Vec<i32> = Vec::new();
+    for field in f.iter().filter(|field| field.number == 4) {
+        match &field.value {
+            p::Value::Varint(value) => results.push(*value as u32 as i32),
+            p::Value::Bytes(raw) => {
+                let mut cursor = raw.as_slice();
+                while !cursor.is_empty() {
+                    let (value, rest) = read_varint(cursor)?;
+                    results.push(value as u32 as i32);
+                    cursor = rest;
+                }
+            }
+            _ => bail!("invalid contact result"),
+        }
+    }
+    ensure!(
+        results.is_empty() || results.len() == slots.len(),
+        "contact reply lists {} results for {} slots",
+        results.len(),
+        slots.len()
+    );
+
     let mut out = Vec::new();
-    for field in f.iter().filter(|f| f.number == 3) {
-        let p::Value::Bytes(raw) = &field.value else {
-            bail!("invalid contact slot");
-        };
+    for (index, raw) in slots.iter().enumerate() {
         let fields = p::decode(raw)?;
-        if p::optional_data(&fields, 1)? == Some(&[][..]) {
+        // An explicitly empty identity is a placeholder - but only when the
+        // result code says so (or when no codes came at all). "Empty" can arrive
+        // either as a zero-length field or as a wrapper whose text is empty.
+        let empty = match p::optional_data(&fields, 1)? {
+            Some([]) => true,
+            Some(raw) => match p::decode(raw) {
+                Ok(inner) => p::optional_data(&inner, 1)?
+                    .map(|text| text.is_empty())
+                    .unwrap_or(false),
+                Err(_) => false,
+            },
+            None => false,
+        };
+        let placeholder = results.get(index).map(|code| *code == 1).unwrap_or(true);
+        if empty && placeholder {
             continue;
         }
         let record = decode_contact(raw)?;
@@ -1396,6 +1473,67 @@ mod tests {
         ])
         .unwrap();
         assert!(decode_room(&other, "1@chatroom").is_err());
+    }
+
+    #[test]
+    fn contact_reply_checks_its_counts_and_placeholders() {
+        let slot = |user: &str| -> Vec<u8> {
+            p::message(&[
+                p::bytes(1, &p::bytes(1, user.as_bytes())),
+                p::bytes(2, &p::bytes(1, b"nick")),
+            ])
+            .unwrap()
+        };
+        let empty_slot = p::message(&[p::bytes(1, &p::bytes(1, b""))]).unwrap();
+        let bare_empty_slot = p::message(&[p::bytes(1, &[])]).unwrap();
+        let requested = vec!["a".to_string(), "b".to_string()];
+
+        let build = |slots: &[Vec<u8>], declared: u64, results: &[u64]| {
+            let mut fields = vec![
+                p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+                p::uint(2, declared),
+            ];
+            for slot in slots {
+                fields.push(p::bytes(3, slot));
+            }
+            for result in results {
+                fields.push(p::uint(4, *result));
+            }
+            p::message(&fields).unwrap()
+        };
+
+        // a placeholder (empty identity, result 1) is skipped and the rest stay
+        let reply = build(&[slot("a"), empty_slot.clone()], 2, &[0, 1]);
+        let contacts = decode_contacts(&reply, &requested).unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].username, "a");
+
+        // and the same placeholder written as a bare zero-length field
+        let bare = build(&[slot("a"), bare_empty_slot.clone()], 2, &[0, 1]);
+        assert_eq!(decode_contacts(&bare, &requested).unwrap().len(), 1);
+
+        // a declared count that disagrees with the slots is caught
+        assert!(decode_contacts(&build(&[slot("a")], 3, &[0]), &requested).is_err());
+        // and a count larger than the request is caught too
+        assert!(decode_contacts(&build(&[slot("a"), slot("b")], 3, &[0, 0]), &requested).is_err());
+
+        // results, when present, must line up with the slots
+        assert!(decode_contacts(&build(&[slot("a"), slot("b")], 2, &[0]), &requested).is_err());
+
+        // the same placeholder rule applies to a packed result blob
+        let packed = p::message(&[
+            p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+            p::uint(2, 2),
+            p::bytes(3, &slot("a")),
+            p::bytes(3, &empty_slot),
+            p::bytes(4, &[0u8, 1]),
+        ])
+        .unwrap();
+        let contacts = decode_contacts(&packed, &requested).unwrap();
+        assert_eq!(contacts.len(), 1, "packed results skip the placeholder too");
+
+        // an unrequested identity still fails
+        assert!(decode_contacts(&build(&[slot("z")], 1, &[0]), &requested).is_err());
     }
 
     #[test]
