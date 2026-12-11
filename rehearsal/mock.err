@@ -27,6 +27,7 @@ mock: answering cgi 149 path /cgi-bin/micromsg-bin/uploadvideo
 mock: answering cgi 127 path /cgi-bin/micromsg-bin/uploadvoice
 mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
 mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
+mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
 mock: answering cgi 379 path /cgi-bin/micromsg-bin/getcdndns
 mock: answering cgi 110 path /cgi-bin/micromsg-bin/uploadmsgimg
 mock: answering cgi 522 path /cgi-bin/micromsg-bin/newsendmsg
@@ -39,7 +40,7 @@ mock: answering cgi 518 path /cgi-bin/micromsg-bin/heartbeat
 mock: answering cgi 379 path /cgi-bin/micromsg-bin/getcdndns
 mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
 mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
-mock: cbc unpad failed
+mock: authenticated length mismatch
 mock: answering cgi 763 path /cgi-bin/micromsg-bin/secautoauth
 mock: prelogin cgi 763
 mock: answering cgi 8674 path /cgi-bin/micromsg-bin/contactsync

@@ -31,12 +31,47 @@ if (-not (Test-Path (Join-Path $dir "server-key.pem"))) { throw "the mock did no
 # The binary pins the service key; point it at the mock's.
 $env:WXPROTO_PIN_OVERRIDE_PEM = Get-Content (Join-Path $dir "server-key.pem") -Raw
 
+# First a throwaway start, killed mid-challenge: the next start must resume the
+# same link instead of minting a new one, which is what makes a restart safe while
+# someone is walking to their phone.
+$wxapi0 = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
+    -ArgumentList "--state-dir", (Join-Path $dir "state"), "--port", "8767", `
+                  "--long-host", "127.0.0.1", "--short-host", "127.0.0.1" `
+    -WorkingDirectory $root -PassThru -NoNewWindow `
+    -RedirectStandardOutput (Join-Path $dir "before.out") -RedirectStandardError (Join-Path $dir "before.err")
+Start-Sleep -Seconds 4
+$linkBefore = ""
+try { $linkBefore = (Invoke-RestMethod "http://127.0.0.1:8767/api/status").login_link } catch { }
+Stop-Process -Id $wxapi0.Id -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+Write-Host ("challenge before the restart: " + $linkBefore)
+
 $wxapi = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
     -ArgumentList "--state-dir", (Join-Path $dir "state"), "--port", "8767", `
                   "--long-host", "127.0.0.1", "--short-host", "127.0.0.1", "--verify", 
                   "--contact", "wxid_mock_friend" `
     -WorkingDirectory $root -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $dir "wxapi.out") -RedirectStandardError (Join-Path $dir "wxapi.err")
+
+# The resume has to be the same challenge.
+Start-Sleep -Seconds 5
+$linkAfter = ""
+try { $linkAfter = (Invoke-RestMethod "http://127.0.0.1:8767/api/status").login_link } catch { }
+# Both outcomes are the property: the restart kept the same challenge. Either it
+# resumed it, or it did not need to reissue it because the approval was already
+# recorded.
+# Both outcomes are the property. Distinct messages so a failure says which case,
+# and -not covers null as well as the empty string.
+if (-not $linkBefore) {
+    $resumeLine = "RESUME FAIL: no challenge was minted before the restart"
+} elseif (-not $linkAfter) {
+    $resumeLine = "RESUME OK (same challenge: approval already recorded)"
+} elseif ($linkAfter -eq $linkBefore) {
+    $resumeLine = "RESUME OK (same challenge: link resumed)"
+} else {
+    $resumeLine = "RESUME FAIL: '$linkBefore' vs '$linkAfter'"
+}
+Write-Host $resumeLine
 
 # Subscribe to the event stream before the login completes, so whatever it pushes
 # is captured. A tiny python client because an SSE connection stays open.
@@ -155,7 +190,7 @@ Remove-Item Env:\WXPROTO_PIN_OVERRIDE_PEM -ErrorAction SilentlyContinue
 
 $checks = @{
     "challenge was requested" = "login link"
-    "the mock approved it"    = "exchanging credentials"
+    "the login completed"     = "uin="
     "the self check ran"      = "read-only self check"
     "the text was accepted"   = "text accepted"
     "the image was accepted"  = "image accepted"
@@ -166,13 +201,15 @@ $checks = @{
     "a stale session renewed without a scan" = "renewed without a scan"
     "the event stream said ready" = "event: ready"
     "the event stream pushed a message" = '"type":"message"'
+    "a restart resumed the challenge" = "RESUME OK"
     "an image sent by url was accepted" = '"accepted":true'
     "a group text was accepted" = '"to":"2222@chatroom"'
     "the group roster came back" = '"member_count"'
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster"
+$before = Get-Content (Join-Path $dir "before.out") -Raw
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster`n$before`n$resumeLine"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

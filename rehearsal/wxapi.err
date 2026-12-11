@@ -1,24 +1,11 @@
 [mmtls] ClientHello sent (226 bytes)
 [mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
 [mmtls] handshake keys derived
-[mmtls] signature record opened, sig=72 bytes
+[mmtls] signature record opened, sig=71 bytes
 [mmtls] server signature verified
 [mmtls] 1 ticket(s)
 [mmtls] finished record opened
 [mmtls] application NOOP opened
-[lan] 已上报 192.168.8.178:8050（真的在监听），服务端 token 14 字节
-服务端要求局域网校验，已上报本机地址 (token mock-lan…)
-登录服务要求切换机房 / redirecting to 127.0.0.1 + 127.0.0.1
-[mmtls] ClientHello sent (226 bytes)
-[mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
-[mmtls] handshake keys derived
-[mmtls] signature record opened, sig=70 bytes
-[mmtls] server signature verified
-[mmtls] 1 ticket(s)
-[mmtls] finished record opened
-[mmtls] application NOOP opened
-secmanualauth returned -5
-换凭证失败（第 1 次）/ exchange failed: account authentication returned -5
 [login] auth reply: 222 字节, 顶层字段 [1, 2, 3, 4], 密钥段 mask=Some("Varint(1)"), 密钥信息 0 字节
 [login]   AuthSect 字段 [1, 2, 3, 4, 10, 19], 其中字段 19=Some("Varint(4)")（0x4 表示会话密钥被包了）
 [login] 本地 P-224 公钥 57 字节
