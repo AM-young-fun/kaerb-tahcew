@@ -1,0 +1,125 @@
+# kaerb-tahcew — WeChat 4.x native protocol client + HTTP API, in Rust
+
+`kaerb-tahcew` talks to WeChat the way the official desktop client talks to it.
+No injected DLL, no Windows API, no UI automation, no Electron helper, no
+OpenSSL, no official binary shipped alongside: just a Rust process that speaks
+the wire protocol, so it runs on Linux.
+
+```text
+$ wxapi --state-dir ./state --port 8765
+  <QR + login link printed in the console>
+  scan it with WeChat once, then:
+
+  GET  /api/status
+  GET  /api/chats                       # conversations + unread counts
+  GET  /api/contacts                    # address book
+  POST /api/send/text   {"to":"张三","text":"hi"}
+  POST /api/send/image  {"to":"张三","path":"a.jpg"}
+  POST /api/send/video  {"to":"张三","path":"a.mp4","seconds":3}
+  POST /api/send/voice  {"to":"张三","path":"a.wav"}
+```
+
+`to` accepts a raw username (`wxid_…`, `…@chatroom`) or a display name / remark
+from the address book.
+
+## Why this shape
+
+The native client protocol is the only surface that gives a *personal* account
+(not a bot namespace) the things a client has: the conversation list with unread
+state, the address book, and media sending to contacts and groups — from a
+headless process, on Linux. It is also the surface the installed Windows client
+uses, so the client's own configuration on disk is ground truth for it.
+
+## Architecture
+
+| crate | responsibility |
+| --- | --- |
+| `wxproto` | the whole protocol, from TCP up |
+| `wxapi` | `axum` HTTP server, console QR login, local state |
+
+Inside `wxproto`:
+
+| module | responsibility |
+| --- | --- |
+| `mmtls` | MMTLS: handshake, records, long link, plaintext-HTTP short link, pinned P-256 pins |
+| `business` | mm header, prelogin ECDH envelope, authenticated packet framing |
+| `protobuf` | WeChat's schemaless numbered protobuf primitives |
+| `crypto` | ECDH (P-256/P-224), AES-GCM/CBC/ECB, HKDF, header checksum, RSA-1024 |
+| `notice` | the native `notice_id` header hash (known-answer tested) |
+| `wire` | typed CGI payloads: QR login, auth, NewSync, contacts, rooms, send |
+| `client` | login state machine and account operations |
+| `media` | CDN credentials, encrypted uploads, image/video payloads |
+| `silk` | voice notes, over the vendored SILK SDK |
+| `qr` | decode the QR PNG, render it to a terminal |
+| `store` | on-disk account state so a phone scan is needed only once |
+
+Wire shape of one call:
+
+```text
+TCP :80 to long.weixin.qq.com      (once, then the ticket is cached ~50 min)
+  MMTLS handshake 0xf104: ECDHE P-256 x2, pinned server ECDSA, Finished, NOOP
+  -> resumption ticket + access PSK
+TCP :80 to short.weixin.qq.com
+  POST /mmtls/<random>  body = early-data records under the ticket PSK
+    -> business envelope (AES-192-GCM over an ECDH secret, zlib)
+       -> mm header (0xbf, flags, return code, cookie, cgi, lengths, checksum,
+          notice_id) + the CGI payload, AES-128-CBC or AES-192-GCM
+```
+
+The login flow is the only one on the *prelogin* envelope (mode 12); it needs no
+session keys, which is why a QR challenge can be requested before the account is
+authenticated.
+
+## What is verified
+
+Live against the real service, from this repo's code (see
+[`docs/ANALYSIS.md`](docs/ANALYSIS.md) for the evidence trail):
+
+* MMTLS handshake, including the pinned server ECDSA signature and both
+  Finished MACs, and the mandatory NOOP proof;
+* ticket issuance and the short-link early-data exchange;
+* business envelope `return_code == 0` with the expected `cgi` and mode;
+* a real `getloginqrcode` challenge whose QR decodes to
+  `http://weixin.qq.com/x/…`.
+
+39 unit tests cover the primitives and every codec's known-answer vectors.
+
+## Build
+
+Linux (no extra setup):
+
+```bash
+cargo build --release
+```
+
+Windows with the `windows-gnu` toolchain needs a mingw-w64 on `PATH` for
+`dlltool`/`as`/`gcc`, and the toolchain's own self-contained `gcc` as linker:
+
+```powershell
+$sc = "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained"
+$env:PATH = "C:\tools\mingw\w64devkit\bin;$sc;$env:PATH"
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "$sc\x86_64-w64-mingw32-gcc.exe"
+$env:CC = "C:\tools\mingw\w64devkit\bin\gcc.exe"
+cargo build --release
+```
+
+`wxproto` builds without the `voice-silk` feature too, in which case voice notes
+must already be SILK.
+
+## Notes on safety
+
+The account is shared with a real client, so the API is deliberately slow: one
+sync every 8 seconds (20 after a failure), a cached handshake for ~50 minutes,
+and no automatic resend of a call whose outcome is uncertain. Credentials are
+written to `state/account.json` after a first successful login, so the scan is
+needed once.
+
+## Layout
+
+```
+crates/wxproto/src/     protocol implementation
+crates/wxproto/vendor/  SILK SDK (see its LICENSE files)
+crates/wxapi/src/       HTTP API + console login
+docs/ANALYSIS.md        what was learned from the installed client
+docs/spec/              condensed wire specs used while reimplementing
+```
