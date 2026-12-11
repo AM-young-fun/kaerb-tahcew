@@ -90,14 +90,20 @@ rather than expecting the process to.
 ## 4. Sending by hand
 
     curl -s -X POST http://127.0.0.1:8765/api/selftest   # re-run the read-only check
+    # before a scan this answers 502 "not logged in" - that is the endpoint working
     curl -s http://127.0.0.1:8765/api/status
     curl -s http://127.0.0.1:8765/api/contacts | jq '.[].display'   # a bare array
     curl -s http://127.0.0.1:8765/api/chats | jq '.chats[] | {display, unread, last_text}'
+
+    # the same two without jq, which this machine does not have:
+    (Invoke-RestMethod http://127.0.0.1:8765/api/contacts) | Select-Object display
+    (Invoke-RestMethod http://127.0.0.1:8765/api/chats).chats | Select-Object display, unread, last_text
     curl -s -X POST http://127.0.0.1:8765/api/send/text \
          -H 'content-type: application/json' \
          -d '{"to":"张三","text":"hello from wxapi"}'
 
-(`jq` is optional; the JSON is readable without it.)
+(`jq` is optional and is not installed here; the JSON is readable without it, and
+the PowerShell equivalents above need nothing.)
 
 `to` takes a display name (tolerant matching), a remark, a nickname or a wxid -
 and after a sync, a wxid you have been chatting with. Ambiguous names print the
