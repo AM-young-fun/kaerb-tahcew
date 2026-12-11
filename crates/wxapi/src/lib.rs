@@ -43,7 +43,9 @@ use wxproto::client::{Client, LoginStatus};
 use wxproto::media::{self, StoredChat, StoredContact, StoredMessage};
 use wxproto::{qr, AccountStore};
 
+pub mod db;
 pub mod fetch;
+pub mod tenant;
 
 /// Everything a handler needs. Public so a test can drive a handler directly,
 /// which avoids pulling a whole HTTP client into the dev-dependencies.
@@ -155,16 +157,13 @@ impl LocalState {
                     continue;
                 }
             }
-            let peer = message.peer.clone();
-            // The sync decoder already derives this from the sender, but own
-            // identity is known here too - and the sender is the authority.
-            let outgoing = if self.own_username.is_empty() {
-                message.outgoing
-            } else {
-                message.from == self.own_username
+            let Some(stored) = stored_message(message, &self.own_username) else {
+                continue;
             };
+            let peer = stored.peer.clone();
+            let outgoing = stored.outgoing;
             let is_group = wxproto::wire::is_group_id(&peer);
-            let text = describe(message);
+            let text = stored.text.clone();
             let display = self.display_for(&peer);
             let index = match self.chats.iter().position(|c| c.peer == peer) {
                 Some(index) => index,
@@ -191,14 +190,6 @@ impl LocalState {
                 }
                 entry.display = display;
             }
-            let stored = StoredMessage {
-                peer: peer.clone(),
-                from: message.from.clone(),
-                outgoing,
-                message_type: message.message_type,
-                text,
-                at: message.created_at,
-            };
             fresh.push(stored.clone());
             self.messages.push(stored);
         }
@@ -266,6 +257,34 @@ impl LocalState {
             .first()
             .map(|contact| contact.username.clone())
     }
+}
+
+/// The stored form of one wire message, or `None` when it is a read control
+/// rather than a message. Shared by the single-account `LocalState` and the
+/// multi-tenant store so both describe a message the same way.
+pub fn stored_message(
+    message: &wxproto::wire::AddMessage,
+    own_username: &str,
+) -> Option<StoredMessage> {
+    if message.message_type == 51 && wxproto::wire::parse_read_control(&message.content).is_some()
+    {
+        return None;
+    }
+    // The sync decoder already derives this from the sender, but own identity
+    // is known here too - and the sender is the authority.
+    let outgoing = if own_username.is_empty() {
+        message.outgoing
+    } else {
+        message.from == own_username
+    };
+    Some(StoredMessage {
+        peer: message.peer.clone(),
+        from: message.from.clone(),
+        outgoing,
+        message_type: message.message_type,
+        text: describe(message),
+        at: message.created_at,
+    })
 }
 
 fn describe(message: &wxproto::wire::AddMessage) -> String {

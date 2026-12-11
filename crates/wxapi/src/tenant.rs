@@ -1,0 +1,658 @@
+//! The multi-tenant runtime: one `Account` per bound session, each with its own
+//! `Client`, its own sync loop and its own broadcast channel for `GET /events`.
+//!
+//! The lifecycle of a session is
+//!
+//! ```text
+//! POST /v1/sessions            -> Account { phase: pending }, a QR is fetched
+//! GET  /v1/sessions/{id}       -> scanned / approved while the phone acts
+//! (approved)                   -> complete_login, account saved, sync starts
+//! GET  /v1/sessions/{id}/events-> live messages from then on
+//! DELETE /v1/sessions/{id}     -> logout, rows deleted
+//! ```
+
+use crate::db::Db;
+use crate::fetch;
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::broadcast;
+use wxproto::client::{Client, LoginStatus};
+use wxproto::media::{self, StoredContact, StoredMessage};
+
+/// How long a QR challenge keeps being replaced before the session is abandoned.
+const LOGIN_DEADLINE: Duration = Duration::from_secs(15 * 60);
+const QR_POLL: Duration = Duration::from_secs(2);
+
+pub struct Account {
+    pub id: String,
+    pub client: Client,
+    pub events: broadcast::Sender<Value>,
+    pub shutdown: Arc<AtomicBool>,
+    /// "pending" | "scanned" | "approved" | "bound" | "expired" | "rejected"
+    pub phase: Arc<Mutex<&'static str>>,
+}
+
+/// Where new messages are POSTed, in addition to the SSE stream.
+#[derive(Clone)]
+pub struct Webhook {
+    pub url: String,
+    /// When set, every body carries `x-wxapi-signature: sha256=<hex hmac>`.
+    pub secret: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Service {
+    db: Db,
+    incoming: PathBuf,
+    device_base: String,
+    device_type: Option<String>,
+    public_base: Option<String>,
+    max_sessions: usize,
+    webhook: Option<Webhook>,
+    http: reqwest::Client,
+    accounts: Arc<Mutex<HashMap<String, Arc<Account>>>>,
+}
+
+impl Service {
+    pub fn new(
+        db: Db,
+        incoming: PathBuf,
+        device_base: String,
+        device_type: Option<String>,
+        public_base: Option<String>,
+        max_sessions: usize,
+        webhook: Option<Webhook>,
+    ) -> Self {
+        Self {
+            db,
+            incoming,
+            device_base,
+            device_type,
+            public_base,
+            max_sessions: max_sessions.max(1),
+            webhook,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_default(),
+            accounts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub fn public_base(&self) -> Option<&str> {
+        self.public_base.as_deref()
+    }
+
+    /// Start a login: a new session id, a real QR challenge from the service,
+    /// and a background task that polls the phone's answer. The first challenge
+    /// is requested here, so the caller gets a link it can show immediately.
+    pub async fn create(&self) -> Result<(String, String)> {
+        let pending = self
+            .db
+            .list_sessions()?
+            .into_iter()
+            .filter(|row| row.status == "pending")
+            .count();
+        if pending >= self.max_sessions {
+            bail!(
+                "too many pending logins ({}); finish or delete one first",
+                self.max_sessions
+            );
+        }
+        if let Some(kind) = &self.device_type {
+            // Affects the next device profile the login generates.
+            let _ = wxproto::client::set_default_device_type(kind);
+        }
+        let raw = wxproto::crypto::random::<16>().context("generate a session id")?;
+        let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let now = now();
+        self.db.create_session(&id, &self.computer_name(&id), now)?;
+
+        let account = Arc::new(Account {
+            id: id.clone(),
+            client: Client::new(Duration::from_secs(30)),
+            events: broadcast::channel(512).0,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            phase: Arc::new(Mutex::new("pending")),
+        });
+        self.accounts
+            .lock()
+            .unwrap()
+            .insert(id.clone(), account.clone());
+
+        let name = self.computer_name(&id);
+        let first = account.client.start_qr_login(&name).await?;
+        self.publish_qr(&account, &first)?;
+        let link = first.login_link();
+
+        let service = self.clone();
+        let tag = id.clone();
+        tokio::spawn(async move {
+            if let Err(e) = service.run_login(account, first).await {
+                eprintln!("login for {} ended: {e:#}", &tag[..8.min(tag.len())]);
+            }
+        });
+        Ok((id, link))
+    }
+
+    fn computer_name(&self, id: &str) -> String {
+        let short = &id[..id.len().min(6)];
+        format!("{}-{}", self.device_base, short)
+    }
+
+    pub fn account(&self, id: &str) -> Option<Arc<Account>> {
+        self.accounts.lock().unwrap().get(id).cloned()
+    }
+
+    /// The account for a bound session, loading it from SQLite on first use -
+    /// that is what lets the process restart without asking for another scan.
+    pub fn ensure_loaded(&self, id: &str) -> Result<Arc<Account>> {
+        if let Some(account) = self.account(id) {
+            return Ok(account);
+        }
+        let state = self
+            .db
+            .account(id)?
+            .ok_or_else(|| anyhow!("session {id} is not bound yet"))?;
+        let client = Client::with_account(state, Duration::from_secs(30))?;
+        let account = Arc::new(Account {
+            id: id.to_string(),
+            client,
+            events: broadcast::channel(512).0,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            phase: Arc::new(Mutex::new("bound")),
+        });
+        self.accounts
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), account.clone());
+        self.spawn_sync(account.clone());
+        Ok(account)
+    }
+
+    /// Restart recovery: every session that has credentials keeps syncing.
+    pub fn resume(&self) -> Result<usize> {
+        let ids = self.db.bound_sessions()?;
+        let mut resumed = 0usize;
+        for id in ids {
+            if let Err(e) = self.ensure_loaded(&id) {
+                eprintln!("cannot resume {}: {e:#}", &id[..8.min(id.len())]);
+                continue;
+            }
+            resumed += 1;
+        }
+        Ok(resumed)
+    }
+
+    async fn run_login(
+        &self,
+        account: Arc<Account>,
+        mut attempt: wxproto::client::LoginAttempt,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + LOGIN_DEADLINE;
+        let computer_name = self.computer_name(&account.id);
+        let mut challenge_at = std::time::Instant::now();
+        let mut last_note = std::time::Instant::now();
+        loop {
+            if std::time::Instant::now() > deadline {
+                self.finish(&account, "expired").await?;
+                return Ok(());
+            }
+            tokio::time::sleep(QR_POLL).await;
+            match account.client.poll_login(&mut attempt).await {
+                Ok(LoginStatus::Pending) => {
+                    if last_note.elapsed() > Duration::from_secs(30) {
+                        last_note = std::time::Instant::now();
+                        println!(
+                            "{}: waiting for a scan (challenge {}s old)",
+                            &account.id[..8.min(account.id.len())],
+                            challenge_at.elapsed().as_secs()
+                        );
+                    }
+                }
+                Ok(LoginStatus::Scanned) => self.set_phase(&account, "scanned")?,
+                Ok(LoginStatus::Approved) => {
+                    self.set_phase(&account, "approved")?;
+                    match account.client.complete_login(&mut attempt).await {
+                        Ok(state) => {
+                            self.db.save_account(&account.id, &state, now())?;
+                            self.finish(&account, "bound").await?;
+                            self.spawn_sync(account.clone());
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!("credential exchange failed: {e:#}");
+                            self.finish(&account, "expired").await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(LoginStatus::Expired) => {
+                    // A challenge only lives a few minutes: fetch another.
+                    match account.client.start_qr_login(&computer_name).await {
+                        Ok(fresh) => {
+                            attempt = fresh;
+                            challenge_at = std::time::Instant::now();
+                            self.publish_qr(&account, &attempt)?;
+                            println!(
+                                "{}: challenge expired, requesting a new one",
+                                &account.id[..8.min(account.id.len())]
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("qr refresh failed: {e:#}");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+                Ok(LoginStatus::Rejected) => {
+                    self.finish(&account, "rejected").await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("poll failed: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
+    }
+
+    fn publish_qr(&self, account: &Account, attempt: &wxproto::client::LoginAttempt) -> Result<()> {
+        let link = attempt.login_link();
+        self.db.set_qr(&account.id, &link, &attempt.qr_png, now())?;
+        Ok(())
+    }
+
+    fn set_phase(&self, account: &Account, phase: &'static str) -> Result<()> {
+        *account.phase.lock().unwrap() = phase;
+        self.db.set_status(&account.id, phase, now())?;
+        Ok(())
+    }
+
+    async fn finish(&self, account: &Account, phase: &'static str) -> Result<()> {
+        *account.phase.lock().unwrap() = phase;
+        self.db.set_status(&account.id, phase, now())?;
+        if phase != "bound" {
+            self.db.clear_qr(&account.id)?;
+        }
+        Ok(())
+    }
+
+    pub fn spawn_sync(&self, account: Arc<Account>) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            service.run_sync(account).await;
+        });
+    }
+
+    /// Log out for real and forget the session.
+    pub async fn logout(&self, id: &str) -> Result<()> {
+        if let Some(account) = self.account(id) {
+            let _ = account.client.logout().await;
+            account.shutdown.store(true, Ordering::Relaxed);
+            account.client.forget_account();
+        }
+        self.accounts.lock().unwrap().remove(id);
+        self.db.delete_session(id)?;
+        Ok(())
+    }
+
+    /// Contact display name -> username, using the cached address book.
+    pub fn resolve(&self, id: &str, target: &str) -> Result<String> {
+        self.db
+            .resolve(id, target)?
+            .ok_or_else(|| anyhow!("no contact matches {target:?}"))
+    }
+
+    /// Pull the address book and cache it. `sync_contacts` is cheap; the
+    /// `initcontact` walk is the fallback for accounts where it is refused.
+    pub async fn refresh_contacts(&self, id: &str) -> Result<usize> {
+        let account = self.ensure_loaded(id)?;
+        let list = match account.client.sync_contacts(20).await {
+            Ok(list) if !list.is_empty() => list,
+            _ => {
+                let identities = account.client.contact_identities(60).await?;
+                let mut out = Vec::new();
+                for chunk in identities.chunks(2) {
+                    if let Ok(found) = account.client.lookup_contacts(chunk).await {
+                        out.extend(found);
+                    }
+                }
+                out
+            }
+        };
+        let stored: Vec<StoredContact> = list
+            .into_iter()
+            .map(|record| StoredContact {
+                is_group: record.is_group,
+                username: record.username,
+                nickname: record.nickname,
+                remark: record.remark,
+            })
+            .collect();
+        self.db.replace_contacts(id, &stored)?;
+        Ok(stored.len())
+    }
+
+    pub async fn send_text(&self, id: &str, to: &str, text: &str) -> Result<Value> {
+        let account = self.ensure_loaded(id)?;
+        let to = self.resolve(id, to)?;
+        let receipt = account.client.send_text(&to, text).await?;
+        Ok(json!({ "to": to, "receipt": receipt }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media(
+        &self,
+        id: &str,
+        to: &str,
+        url: Option<&str>,
+        path: Option<&str>,
+        kind: MediaKind,
+        seconds: u32,
+        duration_ms: u32,
+        keep: bool,
+    ) -> Result<Value> {
+        let account = self.ensure_loaded(id)?;
+        let to = self.resolve(id, to)?;
+        let (path, temporary) = self.media_source(url, path, keep).await?;
+        let outcome = match kind {
+            MediaKind::Image => media::send_image(&account.client, &to, path.as_path()).await,
+            MediaKind::Video => media::send_video(&account.client, &to, path.as_path(), seconds).await,
+            MediaKind::Voice => {
+                media::send_voice(&account.client, &to, path.as_path(), duration_ms).await
+            }
+        };
+        if temporary {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(json!({
+            "to": to,
+            "result": outcome?,
+            "source": path.display().to_string(),
+        }))
+    }
+
+    async fn media_source(
+        &self,
+        url: Option<&str>,
+        path: Option<&str>,
+        keep: bool,
+    ) -> Result<(PathBuf, bool)> {
+        match (url, path) {
+            (Some(url), _) if !url.trim().is_empty() => {
+                let got = fetch::download(url, &self.incoming, fetch::MAX_BYTES).await?;
+                Ok((got.path, !keep))
+            }
+            (None, Some(path)) if !path.trim().is_empty() => Ok((PathBuf::from(path), false)),
+            _ => bail!("give either \"path\" or \"url\""),
+        }
+    }
+
+    pub async fn probe_image(&self, id: &str, to: &str, url: Option<&str>, path: Option<&str>) -> Result<Value> {
+        let account = self.ensure_loaded(id)?;
+        let (path, temporary) = self.media_source(url, path, false).await?;
+        let report = media::probe_image(&account.client, to, path.as_path()).await;
+        if temporary {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(json!({ "to": to, "report": report? }))
+    }
+
+    pub async fn sync_now(&self, id: &str) -> Result<usize> {
+        let account = self.ensure_loaded(id)?;
+        self.sync_once(&account).await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Voice,
+}
+
+impl Service {
+    async fn run_sync(&self, account: Arc<Account>) {
+        let mut interval = Duration::from_secs(8);
+        let mut first = true;
+        loop {
+            if account.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::time::sleep(interval).await;
+            match self.sync_once(&account).await {
+                Ok(count) => {
+                    if first || count > 0 {
+                        println!(
+                            "{}: sync {} new messages",
+                            &account.id[..8.min(account.id.len())],
+                            count
+                        );
+                    }
+                    first = false;
+                    interval = Duration::from_secs(if count > 0 { 8 } else { 20 });
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{}: sync failed: {e:#}",
+                        &account.id[..8.min(account.id.len())]
+                    );
+                    interval = Duration::from_secs(20);
+                }
+            }
+        }
+    }
+
+    /// One sync page: persisted, fanned out to SSE subscribers, and POSTed to
+    /// the webhook when one is configured.
+    async fn sync_once(&self, account: &Account) -> Result<usize> {
+        let own = account
+            .client
+            .account()
+            .map(|state| state.own_username)
+            .unwrap_or_default();
+        let cursor = self.db.cursor(&account.id)?;
+        let (messages, next) = account.client.sync_all(&cursor, 8).await?;
+        let stored: Vec<StoredMessage> = messages
+            .iter()
+            .filter_map(|message| crate::stored_message(message, &own))
+            .collect();
+        let inserted = self.db.insert_messages(&account.id, &stored)?;
+        self.db.save_cursor(&account.id, &next)?;
+        for message in &stored {
+            let event = message_event(&account.id, &own, message);
+            let _ = account.events.send(event.clone());
+            if let Some(hook) = &self.webhook {
+                self.deliver(hook.clone(), event);
+            }
+        }
+        Ok(inserted)
+    }
+
+    /// Best effort, off the sync loop: three tries, then give up and say so.
+    fn deliver(&self, hook: Webhook, event: Value) {
+        let client = self.http.clone();
+        tokio::spawn(async move {
+            let body = event.to_string();
+            let signature = hook.secret.as_deref().map(|secret| sign(secret, &body));
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    // 1 s, then 3 s: short enough to stay inside a chat's
+                    // window, long enough to ride out a restarting receiver.
+                    tokio::time::sleep(Duration::from_secs(if attempt == 1 { 1 } else { 3 })).await;
+                }
+                let mut request = client
+                    .post(&hook.url)
+                    .header("content-type", "application/json")
+                    .header("user-agent", "wxapid-webhook/1")
+                    .body(body.clone());
+                if let Some(signature) = &signature {
+                    request = request.header("x-wxapi-signature", format!("sha256={signature}"));
+                }
+                match request.send().await {
+                    Ok(response) if response.status().is_success() => return,
+                    Ok(response) => {
+                        eprintln!("webhook {} answered HTTP {}", hook.url, response.status());
+                    }
+                    Err(e) => eprintln!("webhook {} failed: {e:#}", hook.url),
+                }
+            }
+            eprintln!("webhook {} gave up after 3 attempts", hook.url);
+        });
+    }
+}
+
+/// The body every webhook receiver and every SSE subscriber sees.
+pub fn message_event(session_id: &str, own_username: &str, message: &StoredMessage) -> Value {
+    json!({
+        "type": "message",
+        "session_id": session_id,
+        "event_id": event_id(session_id, message),
+        "own_username": own_username,
+        "peer": message.peer,
+        "from": message.from,
+        "outgoing": message.outgoing,
+        "message_type": message.message_type,
+        "text": message.text,
+        "at": message.at,
+        "received_at": now(),
+    })
+}
+
+/// Stable per message, so a receiver can deduplicate a retried delivery.
+fn event_id(session_id: &str, message: &StoredMessage) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(session_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(message.peer.as_bytes());
+    hasher.update(b"|");
+    hasher.update(message.from.as_bytes());
+    hasher.update(b"|");
+    hasher.update(message.at.to_string());
+    hasher.update(b"|");
+    hasher.update(message.text.as_bytes());
+    hex16(&hasher.finalize())
+}
+
+fn sign(secret: &str, body: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(body.as_bytes());
+    hex16_32(&mac.finalize().into_bytes())
+}
+
+fn hex16(bytes: &[u8]) -> String {
+    bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex16_32(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One connection: read the request, answer 200, hand the bytes back.
+    async fn one_request(listener: tokio::net::TcpListener) -> String {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buffer = vec![0u8; 8192];
+        let mut total = 0usize;
+        loop {
+            let read = socket.read(&mut buffer[total..]).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            total += read;
+            if String::from_utf8_lossy(&buffer[..total]).contains("\r\n\r\n") {
+                let text = String::from_utf8_lossy(&buffer[..total]).to_string();
+                if let Some((head, _)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if total >= head.len() + 4 + length {
+                        break;
+                    }
+                }
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+            .await
+            .expect("write");
+        String::from_utf8_lossy(&buffer[..total]).to_string()
+    }
+
+    #[tokio::test]
+    async fn webhook_posts_the_documented_body_with_a_signature() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral port");
+        let address = listener.local_addr().expect("addr");
+        let server = tokio::spawn(one_request(listener));
+
+        let dir = std::env::temp_dir().join(format!("wxapid-hook-{}", std::process::id()));
+        let db = Db::open(&dir.join("hook.db")).expect("db");
+        let service = Service::new(
+            db,
+            dir.join("incoming"),
+            "test".into(),
+            None,
+            None,
+            4,
+            Some(Webhook {
+                url: format!("http://{address}/hook"),
+                secret: Some("s3cret".into()),
+            }),
+        );
+
+        let message = StoredMessage {
+            peer: "wxid_a".into(),
+            from: "wxid_a".into(),
+            outgoing: false,
+            message_type: 1,
+            text: "在吗".into(),
+            at: 1796975639,
+        };
+        let event = message_event("sess-1", "wxid_me", &message);
+        service.deliver(service.webhook.clone().unwrap(), event.clone());
+
+        let request = server.await.expect("server task");
+        assert!(request.starts_with("POST /hook HTTP/1.1"), "{request}");
+        assert!(request.to_ascii_lowercase().contains("content-type: application/json"));
+        let signature = sign("s3cret", &event.to_string());
+        assert!(
+            request.contains(&format!("x-wxapi-signature: sha256={signature}"))
+                || request.contains(&format!("X-Wxapi-Signature: sha256={signature}")),
+            "{request}"
+        );
+        assert!(request.contains("\"session_id\":\"sess-1\""), "{request}");
+        assert!(request.contains("\"event_id\":\""), "{request}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
