@@ -1322,6 +1322,228 @@ mod tests {
         assert!(lan_request(&device, b"id", &[]).is_err());
     }
 
+
+    /// One shape assertion per request encoder, so a field number cannot drift.
+    /// These are the layouts the spec tables give; the values that matter on the
+    /// wire (task, lengths, nesting) are checked rather than just the presence.
+    mod request_conformance {
+        use super::*;
+
+        fn device() -> DeviceProfile {
+            DeviceProfile::generate().unwrap()
+        }
+
+        fn state(device: DeviceProfile) -> AccountState {
+            AccountState {
+                device,
+                uin: 0x1122_3344,
+                own_username: "me".to_string(),
+                cookie: vec![1, 2, 3],
+                session_key: vec![0u8; 16],
+                request_key: Vec::new(),
+                response_key: Vec::new(),
+                auto_auth_key: Vec::new(),
+                key_info: Vec::new(),
+                long_host: crate::DEFAULT_LONG_HOST.to_string(),
+                short_host: crate::DEFAULT_SHORT_HOST.to_string(),
+            }
+        }
+
+        /// `BaseRequest` contract: field 1 zero byte, field 3 exactly 16 bytes,
+        /// field 4 the client version, field 6 the task.
+        fn assert_base(request: &[u8], task: u64, uin: u32) {
+            let uin = u64::from(uin);
+            let f = p::decode(request).unwrap();
+            let base = p::decode(p::data(&f, 1).unwrap()).unwrap();
+            assert_eq!(p::data(&base, 1).unwrap(), [0u8]);
+            assert_eq!(p::scalar(&base, 2).unwrap(), uin);
+            assert_eq!(p::data(&base, 3).unwrap().len(), 16);
+            assert_eq!(
+                p::scalar(&base, 4).unwrap() as u32 as i32,
+                crate::client::CLIENT_VERSION
+            );
+            assert_eq!(
+                p::data(&base, 5).unwrap(),
+                crate::client::DEVICE_TYPE.as_bytes()
+            );
+            assert_eq!(p::scalar(&base, 6).unwrap(), task);
+        }
+
+        #[test]
+        fn qr_request_shape() {
+            let device = device();
+            let request = qr_request(&device, "computer").unwrap();
+            assert_base(&request, 0, 0);
+            let f = p::decode(&request).unwrap();
+            assert_eq!(p::unbuffer(p::data(&f, 2).unwrap()).unwrap().len(), 16);
+            assert_eq!(p::scalar(&f, 3).unwrap(), 0);
+            assert_eq!(p::data(&f, 4).unwrap(), b"computer");
+        }
+
+        #[test]
+        fn poll_request_shape() {
+            let device = device();
+            let request = poll_request(&device, b"id", 1_700_000_123_456).unwrap();
+            assert_base(&request, 0, 0);
+            let f = p::decode(&request).unwrap();
+            assert_eq!(p::unbuffer(p::data(&f, 2).unwrap()).unwrap().len(), 16);
+            assert_eq!(p::data(&f, 3).unwrap(), b"id");
+            // `(now_ms & 0xFFFF_FFFF) / 1000`, matching the reference byte for
+            // byte. Note the mask happens first, so this is not a Unix second.
+            assert_eq!(
+                p::scalar(&f, 4).unwrap(),
+                (1_700_000_123_456u64 & 0xffff_ffff) / 1000
+            );
+            assert_eq!(p::scalar(&f, 5).unwrap(), 0);
+            assert!(poll_request(&device, b"", 1).is_err());
+        }
+
+        #[test]
+        fn manual_auth_shape() {
+            let device = device();
+            let point = [4u8; 57];
+            let request = manual_auth(&device, "pc", b"c3", b"c4", &point, b"ki").unwrap();
+            let f = p::decode(&request).unwrap();
+            let rsa = p::decode(p::data(&f, 1).unwrap()).unwrap();
+            assert_eq!(p::unbuffer(p::data(&rsa, 1).unwrap()).unwrap().len(), 16);
+            let ecdh = p::decode(p::data(&rsa, 2).unwrap()).unwrap();
+            assert_eq!(p::scalar(&ecdh, 1).unwrap(), 713);
+            assert_eq!(p::unbuffer(p::data(&ecdh, 2).unwrap()).unwrap(), point);
+            assert_eq!(p::data(&rsa, 3).unwrap(), b"c3");
+            assert_eq!(p::data(&rsa, 4).unwrap(), b"c4");
+            assert!(p::data(&rsa, 5).unwrap().is_empty());
+
+            let aes_bytes = p::data(&f, 2).unwrap();
+            let aes = p::decode(aes_bytes).unwrap();
+            // `assert_base` takes a message whose *field 1* is the BaseRequest,
+            // which is the aes message itself here.
+            assert_base(aes_bytes, 1, 0); // task 1, uin 0
+            let body = p::decode(p::data(&aes, 2).unwrap()).unwrap();
+            let _ = p::data(&body, 2).unwrap();
+            assert_eq!(p::unbuffer(p::data(&body, 5).unwrap()).unwrap(), b"ki");
+            assert_eq!(p::scalar(&aes, 5).unwrap(), 0);
+            assert_eq!(p::data(&aes, 8).unwrap(), b"pc");
+            assert_eq!(p::data(&aes, 9).unwrap(), crate::client::DEVICE_TYPE.as_bytes());
+            assert!(p::data(&aes, 11).unwrap().is_empty());
+            assert_eq!(p::scalar(&aes, 13).unwrap() as u32 as i32, 1000);
+            assert_eq!(p::data(&aes, 19).unwrap(), b"0");
+            assert_eq!(p::scalar(&aes, 22).unwrap(), 2);
+            // no key-info means the field is absent, not empty
+            let bare = manual_auth(&device, "pc", b"c3", b"c4", &point, b"").unwrap();
+            let bare = p::decode(&bare).unwrap();
+            let bare = p::decode(p::data(&bare, 2).unwrap()).unwrap();
+            let bare = p::decode(p::data(&bare, 2).unwrap()).unwrap();
+            assert!(p::optional_data(&bare, 5).unwrap().is_none());
+            // and the 57-byte point is enforced
+            assert!(manual_auth(&device, "pc", b"c3", b"c4", &[4u8; 56], b"").is_err());
+        }
+
+        #[test]
+        fn sync_request_shape() {
+            let request = sync_request(&[], crate::client::DEVICE_TYPE, 6).unwrap();
+            let f = p::decode(&request).unwrap();
+            assert_eq!(p::scalar(&p::decode(p::data(&f, 1).unwrap()).unwrap(), 1).unwrap(), 0);
+            assert_eq!(p::scalar(&f, 2).unwrap(), 7);
+            assert_eq!(p::unbuffer(p::data(&f, 3).unwrap()).unwrap(), [0u8]);
+            assert_eq!(p::scalar(&f, 4).unwrap(), 6);
+            assert_eq!(p::data(&f, 5).unwrap(), crate::client::DEVICE_TYPE.as_bytes());
+            assert_eq!(p::scalar(&f, 9).unwrap(), 0);
+            // a committed cursor is passed through unchanged
+            let with = sync_request(&[8, 1, 18, 4, 8, 11], "d", 7).unwrap();
+            let with = p::decode(&with).unwrap();
+            assert_eq!(
+                p::unbuffer(p::data(&with, 3).unwrap()).unwrap(),
+                [8, 1, 18, 4, 8, 11]
+            );
+        }
+
+        #[test]
+        fn contact_request_shape() {
+            let st = state(device());
+            let request = contact_request(&st, &["a".into(), "b".into()]).unwrap();
+            assert_base(&request, 0, st.uin);
+            let f = p::decode(&request).unwrap();
+            assert_eq!(p::scalar(&f, 2).unwrap(), 2);
+            let slots: Vec<&p::Value> = f.iter().filter(|f| f.number == 3).map(|f| &f.value).collect();
+            assert_eq!(slots.len(), 2);
+            let first = match slots[0] {
+                p::Value::Bytes(raw) => p::decode(raw).unwrap(),
+                _ => panic!("contact slot is not bytes"),
+            };
+            assert_eq!(p::data(&first, 1).unwrap(), b"a");
+            assert_eq!(p::scalar(&f, 4).unwrap(), 0);
+            assert_eq!(p::scalar(&f, 6).unwrap(), 0);
+            assert!(contact_request(&st, &["a".into(), "a".into()]).is_err());
+            assert!(contact_request(&st, &[]).is_err());
+        }
+
+        #[test]
+        fn init_contacts_and_room_and_heartbeat_shapes() {
+            // initcontact has no BaseRequest at all
+            let request = init_contacts_request("me", 5, 6).unwrap();
+            let f = p::decode(&request).unwrap();
+            assert_eq!(p::data(&f, 1).unwrap(), b"me");
+            assert_eq!(p::scalar(&f, 2).unwrap(), 5);
+            assert_eq!(p::scalar(&f, 3).unwrap(), 6);
+            assert!(p::optional(&f, 4).unwrap().is_none());
+
+            let st = state(device());
+            let request = room_request(&st, "room@chatroom", 9).unwrap();
+            assert_base(&request, 0, st.uin);
+            let f = p::decode(&request).unwrap();
+            assert_eq!(p::data(&f, 2).unwrap(), b"room@chatroom");
+            assert_eq!(p::scalar(&f, 3).unwrap(), 9);
+            assert!(room_request(&st, "notaroom", 0).is_err());
+
+            let request = heartbeat_request(&st, &[1, 2]).unwrap();
+            assert_base(&request, 0, st.uin);
+            let f = p::decode(&request).unwrap();
+            assert!(p::scalar(&f, 2).unwrap() > 1_600_000_000);
+            assert_eq!(p::unbuffer(p::data(&f, 3).unwrap()).unwrap(), [1, 2]);
+
+            let request = logout_request(&st).unwrap();
+            assert_base(&request, 0, st.uin);
+            assert!(p::optional(&p::decode(&request).unwrap(), 2).unwrap().is_none());
+
+            // `auto_auth` needs a real saved token, so it has its own test;
+            // here only the shapes that need no extra state are checked.
+            assert!(auto_auth(&st, &[4u8; 57], "pc").is_err());
+        }
+
+        #[test]
+        fn auto_auth_needs_a_real_token() {
+            let mut st = state(device());
+            let point = [4u8; 57];
+            // an empty token fails before encoding
+            assert!(auto_auth(&st, &point, "pc").is_err());
+            // the token must itself be an {1: 32 bytes, 2: non-empty} buffer pair
+            st.auto_auth_key = p::message(&[p::bytes(1, &p::buffer(&[7u8; 32]))]).unwrap();
+            assert!(auto_auth(&st, &point, "pc").is_err());
+            st.auto_auth_key = p::message(&[
+                p::bytes(1, &p::buffer(&[7u8; 32])),
+                p::bytes(2, &p::buffer(&[8u8; 4])),
+            ])
+            .unwrap();
+            let request = auto_auth(&st, &point, "pc").unwrap();
+            let f = p::decode(&request).unwrap();
+            let rsa = p::decode(p::data(&f, 1).unwrap()).unwrap();
+            assert_eq!(p::unbuffer(p::data(&rsa, 2).unwrap()).unwrap(), [7u8; 32]);
+            let ecdh = p::decode(p::data(&rsa, 3).unwrap()).unwrap();
+            assert_eq!(p::scalar(&ecdh, 1).unwrap(), 713);
+            assert_eq!(p::unbuffer(p::data(&ecdh, 2).unwrap()).unwrap(), point);
+            let aes_bytes = p::data(&f, 2).unwrap();
+            let aes = p::decode(aes_bytes).unwrap();
+            assert_base(aes_bytes, 12, st.uin); // task 12
+            assert_eq!(
+                p::unbuffer(p::data(&aes, 3).unwrap()).unwrap(),
+                st.auto_auth_key
+            );
+            assert_eq!(p::scalar(&aes, 6).unwrap(), 0);
+            assert_eq!(p::data(&aes, 10).unwrap(), crate::client::DEVICE_TYPE.as_bytes());
+            assert_eq!(p::data(&aes, 11).unwrap(), b"en");
+        }
+    }
+
     #[test]
     fn read_control_parsing() {
         let content = br#"<msg><op id="5"><username>peer</username><name>lastMessage</name><arg>{"messageSvrId":"123","MsgCreateTime":"456"}</arg></op></msg>"#;
