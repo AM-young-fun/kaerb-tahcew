@@ -18,6 +18,13 @@ permissions:
   contents: read
   packages: write
 
+# One build per ref at a time: a fast push sequence otherwise queues several builds
+# of near-identical trees (three were running at once the first time this workflow
+# went live). The group is per-ref, so a tag build is never cancelled by a main push.
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   image:
     runs-on: ubuntu-latest
