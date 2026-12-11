@@ -684,15 +684,13 @@ impl Client {
             // later call presenting the pre-login cookie, which the service
             // answers -13 (SESSION_REJECTED) even for CGIs that cannot return
             // -13 themselves.
-            if !next_cookie.is_empty() {
-                if next_cookie != cookie {
-                    eprintln!(
-                        "[login] 登录回包下发了新的 cookie（{} -> {} 字节），已采用 / adopted the reply cookie",
-                        cookie.len(),
-                        next_cookie.len()
-                    );
-                    cookie = next_cookie;
-                }
+            if !next_cookie.is_empty() && next_cookie != cookie {
+                eprintln!(
+                    "[login] 登录回包下发了新的 cookie（{} -> {} 字节），已采用 / adopted the reply cookie",
+                    cookie.len(),
+                    next_cookie.len()
+                );
+                cookie = next_cookie;
             }
             let (long_host, short_host) = self.hosts();
             let account = reduce_auth(

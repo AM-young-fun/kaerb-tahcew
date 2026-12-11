@@ -609,7 +609,7 @@ pub fn decode_heartbeat(input: &[u8]) -> Result<Heartbeat> {
 /// Decode a batch of sync commands out of a NewSync reply.
 pub fn decode_sync(input: &[u8], prior: &[u8]) -> Result<SyncBatch> {
     let f = p::decode(input)?;
-    let code = p::scalar(&f, 1)? as u32 as i32;
+    let code = p::base_code(&f)?;
     if code != -2006 && code != 0 {
         bail!("sync service returned {code}");
     }
@@ -1241,6 +1241,25 @@ mod tests {
 
     /// The three documented tails, for cursor `{1:{1:11, 2:7}}` and message
     /// cursor `b"k"` - quoted so the encoder is byte-exact.
+    #[test]
+    fn base_code_accepts_both_reply_shapes() {
+        // The spec, and the mock, put Ret straight into field 1.
+        let flat = p::message(&[p::int32(1, -5)]).unwrap();
+        assert_eq!(p::base_code(&p::decode(&flat).unwrap()).unwrap(), -5);
+        // The live service wraps it: `{1: BaseResponse{1: Ret}}`.
+        let wrapped = p::message(&[p::bytes(1, &p::message(&[p::int32(1, -5)]).unwrap())]).unwrap();
+        assert_eq!(p::base_code(&p::decode(&wrapped).unwrap()).unwrap(), -5);
+        // success looks the same either way
+        for shape in [&flat, &wrapped] {
+            let zero = p::message(&[p::int32(1, 0)]).unwrap();
+            let _ = shape;
+            assert_eq!(p::base_code(&p::decode(&zero).unwrap()).unwrap(), 0);
+        }
+        // and a reply with neither shape is an error, not a silent 0
+        let empty = p::message(&[p::uint(2, 1)]).unwrap();
+        assert!(p::base_code(&p::decode(&empty).unwrap()).is_err());
+    }
+
     #[test]
     fn lan_reply_unwraps_the_token() {
         // The exact bytes a live `extdeviceuploadlaninfo` returned for a

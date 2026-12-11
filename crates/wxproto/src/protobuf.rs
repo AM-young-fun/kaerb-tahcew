@@ -172,9 +172,23 @@ pub fn optional_data(fields: &[Field], number: u32) -> Result<Option<&[u8]>> {
 }
 
 /// Read `{1: BaseResponse}` — every WeChat CGI reply starts with one.
+/// The `Ret` of a reply, given a message whose field 1 is the `BaseResponse`.
+///
+/// Two shapes are in use. The spec, and the mock, put `Ret` straight into field
+/// 1; the live service wraps it one level deeper as `{1: BaseResponse{1: Ret}}`.
+/// Accepting either turned up three separate decoders that only handled one of
+/// them - a send that had already gone out, a LAN token, a sync page - so every
+/// caller goes through here now instead of assuming.
 pub fn base_code(fields: &[Field]) -> Result<i32> {
-    let base = decode(data(fields, 1)?)?;
-    Ok(scalar(&base, 1)? as u32 as i32)
+    match optional(fields, 1)? {
+        Some(Value::Bytes(raw)) => {
+            let base = decode(raw)?;
+            Ok(scalar(&base, 1)? as u32 as i32)
+        }
+        Some(Value::Varint(value)) => Ok(*value as u32 as i32),
+        Some(other) => bail!("base response has an unexpected shape: {other:?}"),
+        None => bail!("reply has no base response"),
+    }
 }
 
 /// Read `{2: BaseResponse}` — the second reply slot used by some CGIs.
