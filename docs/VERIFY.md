@@ -128,6 +128,14 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8765/api/send/voice `
 
 ## 5. 只有文本、图片、视频、语音都通了，才去群
 
+先看群里有什么：
+
+`powershell
+Invoke-RestMethod http://127.0.0.1:8765/api/groups
+Invoke-RestMethod "http://127.0.0.1:8765/api/room?peer=<群id>@chatroom"   # 成员名册
+Invoke-RestMethod "http://127.0.0.1:8765/api/messages?peer=<群id>@chatroom&limit=20"
+`
+
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8765/api/chats |
   Where-Object { $_.is_group } | Format-List peer, display, unread

@@ -435,6 +435,82 @@ async fn refresh_contacts(app: &App) -> Result<(), (StatusCode, String)> {
     Ok(())
 }
 
+async fn groups(State(app): State<App>) -> Json<Value> {
+    if app.state.lock().unwrap().contacts.is_empty() {
+        let _ = refresh_contacts(&app).await;
+    }
+    let state = app.state.lock().unwrap();
+    Json(json!(state
+        .contacts
+        .iter()
+        .filter(|c| c.is_group)
+        .map(|c| json!({"peer": c.username, "display": c.display()}))
+        .collect::<Vec<_>>()))
+}
+
+#[derive(Deserialize)]
+struct PeerQuery {
+    peer: String,
+}
+
+/// Live group roster from `getchatroommemberdetail`.
+async fn room(
+    State(app): State<App>,
+    Query(query): Query<PeerQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let peer = resolve(&app, &query.peer)?;
+    let roster = app.client.room_members(&peer, 0).await.map_err(err)?;
+    let members: Vec<Value> = roster
+        .members
+        .iter()
+        .zip(roster.display_names.iter())
+        .map(|(username, display)| json!({"username": username, "display": display}))
+        .collect();
+    Ok(Json(json!({
+        "peer": peer,
+        "version": roster.version,
+        "members": members,
+    })))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    peer: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    50
+}
+
+/// Local message history folded out of sync (not a server-side lookup).
+async fn history(
+    State(app): State<App>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let peer = resolve(&app, &query.peer)?;
+    let limit = query.limit.clamp(1, 1000);
+    let state = app.state.lock().unwrap();
+    let messages: Vec<Value> = state
+        .messages
+        .iter()
+        .filter(|m| m.peer == peer)
+        .rev()
+        .take(limit)
+        .map(|m| {
+            json!({
+                "from": m.from,
+                "outgoing": m.outgoing,
+                "type": m.message_type,
+                "text": m.text,
+                "at": m.at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"peer": peer, "messages": messages})))
+}
+
 async fn chats(State(app): State<App>) -> Json<Value> {
     let state = app.state.lock().unwrap();
     let chats: Vec<Value> = state
@@ -746,6 +822,9 @@ async fn main() -> Result<()> {
         .route("/api/qr", get(qr_png_handler))
         .route("/api/contacts", get(contacts))
         .route("/api/chats", get(chats))
+        .route("/api/groups", get(groups))
+        .route("/api/room", get(room))
+        .route("/api/messages", get(history))
         .route("/api/sync", post(sync))
         .route("/api/send/text", post(send_text))
         .route("/api/send/image", post(send_image))
