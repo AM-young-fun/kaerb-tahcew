@@ -35,7 +35,8 @@ group is reached by surprise; `/api/status` shows how far the phone got.
 
 Nothing needs a phone to be *proved*, either: `scripts\rehearse.ps1` drives a real
 release binary against the offline mock and checks twenty-one steps - a challenge,
-an approval, the credential exchange, the read-only self check, four sends by path
+an approval, the credential exchange, the read-only self check, three sends by path
+(text, image, voice - a video joins them when `--video` names a file)
 and one by url, a group text and its roster, the round trip, four process starts
 (one killed mid-challenge, one reusing the session, one renewing after a refusal
 that escalates through a phone push, one after a logout), and the event stream.
@@ -181,7 +182,7 @@ only unit-tested, and lists the faults that each cost a wasted scan.
 
 `powershell
 scripts
-run.ps1                 # build, scan, self check, then four messages to 张三
+run.ps1                 # build, scan, self check, then text+image+voice to 张三
 scripts
 un.ps1 -NoBuild        # reuse the binary
 scriptsuild.ps1               # just build (stops a running server first)

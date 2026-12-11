@@ -1,6 +1,6 @@
 ﻿# Run the API server: console QR login, then the automated walkthrough.
 #
-#   scripts\run.ps1                    scan, then read-only self check + four messages
+#   scripts\run.ps1                    scan, then read-only self check + text/image/voice
 #   scripts\run.ps1 -Port 9000         a different port
 #   scripts\run.ps1 -Media a.jpg       also probe the CDN and send one image
 #   scripts\run.ps1 -Contact Somebody  a different first-contact test target
@@ -33,6 +33,8 @@ param(
     [switch] $NoBuild,
     [switch] $NoVerify,
     # only the text: the media sends stay for a second, calmer pass
+    # the walkthrough never picks a video by itself; name one to include it
+    [string] $Video = '',
     [switch] $TextOnly,
     [switch] $KeepExisting
 )
@@ -76,6 +78,7 @@ if (-not $NoVerify) {
     $serverArgs += @('--verify', '--contact', $Contact)
 }
 if ($TextOnly) { $serverArgs += @('--text-only') }
+if ($Video) { $serverArgs += @('--video', $Video) }
 if ($Media) { $serverArgs += @('--media', $Media) }
 if ($DeviceName) { $serverArgs += @('--device-name', $DeviceName) }
 if ($DeviceType) { $serverArgs += @('--device-type', $DeviceType) }
