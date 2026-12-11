@@ -1,0 +1,98 @@
+# Status — what is done, what is proven, what is not
+
+Honest split, because "tests pass" and "the server accepted it" are different
+claims. Everything below is from this session on this machine.
+
+## The six requested capabilities
+
+| # | requirement | implementation | live-verified |
+| --- | --- | --- | --- |
+| 0 | server prints a login link and a QR, scan to log in | `wxapi` console QR + `GET /api/qr` + `.wxapi/login-link.txt` | **yes** (real challenge requested and decoded) |
+| 1 | conversation list with new-message state | `GET /api/chats`, NewSync + `Type 51` read controls | no (needs a session) |
+| 2 | contact list | `GET /api/contacts`, `contactsync` then `initcontact` fallback | no |
+| 3 | send text to a contact | `POST /api/send/text`, `newsendmsg` | no |
+| 4 | send image to a person or group | `POST /api/send/image`, CDN upload + `uploadmsgimg` | no |
+| 5 | send video to a person or group | `POST /api/send/video`, CDN upload + `uploadvideo` | no |
+| 6 | send voice to a person or group | `POST /api/send/voice`, SILK encode + `uploadvoice` | no |
+
+Group sending is the same code path with a `…@chatroom` destination; nothing is
+group-specific except the recipient string and the CDN `touser`.
+
+## Proven against the real service
+
+From this repo's own code, over the network:
+
+* MMTLS handshake: ClientHello, ServerHello, ECDHE, the server's ECDSA signature
+  verified against the pinned public key, both Finished MACs, and the NOOP proof;
+* resumption ticket issuance and the short-link early-data exchange;
+* the business envelope: `return_code == 0`, expected `cgi` and mode 12, payload
+  decrypted and inflated;
+* a genuine `getloginqrcode` challenge, whose QR decodes to
+  `http://weixin.qq.com/x/…` and whose PNG renders in the terminal;
+* the observable lifecycle: a challenge polled to expiry, replaced, with the
+  previous one still polled from the ring;
+* `-301` was really returned once (that is how the redirect handling was found).
+
+Replayed offline, from captured bytes: the whole prelogin envelope, signature
+verification and QR parse (`fixtures/live-getloginqrcode.json`).
+
+## Not yet exercised against the server
+
+Everything behind a phone approval: `secmanualauth` completion, the `-301`
+retry, contact bootstrap, `getcontact`, NewSync decode, `newsendmsg`, the CDN
+upload and the three media submits, `getcdndns`, and the LAN challenge upload.
+
+These are covered by unit tests and known-answer vectors, and the media key set
+is asserted key-by-key, but no server has accepted them yet.
+
+## Why a scan is the only missing step
+
+The account is shared with the official client, so the login state was not
+invented: the native session cannot be lifted out of the running Windows client
+(its key derivation is internal), so the client logs in once and then keeps its
+own `state/account.json`.
+
+Seven things that each cost a wasted scan, all fixed and committed:
+
+1. `-301` "switch IDC" was treated as a failure — now follows the redirect once,
+   reusing the request bytes.
+2. An approved-but-unexchanged login was lost on restart — now persisted before
+   the exchange and retried first.
+3. The QR was replaced every 110 s on a timer — now only when the server says it
+   expired, with a long backstop.
+4. A LAN risk challenge was taken as approval, so the exchange failed for lack
+   of credentials — now answered and left `Scanned`.
+5. A restart invalidated the QR — now the live challenge is persisted and
+   resumed (verified: the link survives a restart).
+6. A stale saved session had no recovery — now `secautoauth` renews with no scan.
+7. The login gave up after 15 minutes — now 24 h, so waking up late still works.
+
+## Risk posture
+
+| concern | handling |
+| --- | --- |
+| the account is shared with the official client | handshake cached ~50 min; sync every 8 s (20 s after a failure); < 1 small request/s while waiting for a scan |
+| a fresh login may displace another desktop login | only the scan does that; requesting a challenge is free |
+| duplicate messages | nothing is auto-resent after a submit; one text, then one image if asked |
+| a wrong recipient | `--verify` resolves the contact from the address book and sends nothing if it is not found |
+| media before the risky half | `POST /api/probe/image` uploads to the CDN without sending |
+
+## How to run
+
+```powershell
+scripts\run.ps1                 # build, print the QR, scan, then self check + one text
+scripts\run.ps1 -Media a.jpg    # likewise, but probe the CDN then send one image
+```
+
+On Linux, `cargo build --release` and `wxapi --verify` directly; the scripts only
+exist to set up the Windows-gnu toolchain.
+
+## Remaining assumptions
+
+* The two CGI numbering tables (legacy id in the mm header, modern id in the
+  long-link envelope command) are handled by sending everything over the short
+  link, where only the header id matters.
+* The image upload sends the standard object as the main one (no separate
+  original), so `cdnbigimgurl` is empty and `hdlength` 0.
+* Voice needs SILK input; a 16 kHz mono WAV is converted, anything else must
+  already be SILK.

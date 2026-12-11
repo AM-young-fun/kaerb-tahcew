@@ -84,11 +84,18 @@ Live against the real service, from this repo's code (see
 
 39 unit tests cover the primitives and every codec's known-answer vectors.
 
+## Status
+
+[`docs/STATUS.md`](docs/STATUS.md) splits what is live-verified from what is
+only unit-tested, and lists the seven things that each cost a wasted scan.
+
 ## Quick start on this machine
 
 `powershell
-scriptsun.ps1                 # build, scan, read-only self check + one text to 张三
-scriptsun.ps1 -NoBuild        # reuse the binary
+scripts
+un.ps1                 # build, scan, read-only self check + one text to 张三
+scripts
+un.ps1 -NoBuild        # reuse the binary
 scriptsuild.ps1               # just build (stops a running server first)
 `
 
@@ -131,6 +138,7 @@ needed once.
 crates/wxproto/src/     protocol implementation
 crates/wxproto/vendor/  SILK SDK (see its LICENSE files)
 crates/wxapi/src/       HTTP API + console login
+docs/STATUS.md          what is proven vs not, and why
 docs/PROTOCOL.md        byte-level protocol reference
 docs/VERIFY.md          ordered verification walkthrough
 docs/ANALYSIS.md        what was learned from the installed client
