@@ -4,6 +4,24 @@ Two agent sessions have shared this checkout. Three force-pushes in a row each
 rewrote every SHA and left the *other* side's commits out of the branch, which
 cost a merge every time. The notes below make that cheap to avoid.
 
+## The history was rewritten once, on purpose
+
+On 2026-12-11 the whole history was rewritten to remove personal identifiers that
+should not be public: a real display name, the account's wxid and uin, and two local
+account directory names. Every commit, commit message and the `v0.1.0` tag were
+rewritten, the old refs were deleted, the object database was pruned, and the result
+was force-pushed.
+
+**Do not push anything based on the pre-rewrite history.** A branch or stash taken
+before then will reintroduce the very objects that were scrubbed. If you have local
+work from before, rebase it onto the current `main` and check before pushing:
+
+    git log --all -S"<one of the removed identifiers>" --oneline      # must print nothing
+    git grep -n "<same>" -- .                                          # must print nothing
+
+The placeholder used in code, tests and docs is `张三`; `run.ps1 -Contact <name>` takes
+the real one at runtime, so nothing has to be committed to test against a live contact.
+
 ## Integrating
 
 * Prefer `git pull --rebase origin main` over `git fetch && git reset --hard`.
@@ -34,6 +52,13 @@ like a wiring bug rather than a stale binary - it cost two rounds here.
 calls it unless told `-NoBuild`. Use them, and if you do pass `-NoBuild`, build release
 yourself first.
 
+## Never scrub `state/`
+
+`state/account.json` and `state/local-state.json` hold the live session: the real
+`own_username`, `uin` and session key. A bulk find-and-replace over the checkout will
+break a working login. Those files are ignored by git and never leave the machine; if
+you must clean logs, target `rehearsal/` or the log files, not `state/`.
+
 ## Practical
 
 * The two sessions share `state/` and port 8765, so only one process can hold the
@@ -43,3 +68,5 @@ yourself first.
   service sees a new identity. `--device-type` rewrites the type only.
 * `.wxapi/` is ignored on purpose: the challenge link and PNG are rewritten every
   few minutes.
+* Kill leftover `mock_server` processes before re-running the rehearsal: Windows lets
+  two processes bind 80/443, so a stale mock silently answers instead of the new one.
