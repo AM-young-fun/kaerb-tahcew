@@ -4,7 +4,7 @@
 //! module wraps the vendored SILK SDK (see `vendor/silk`) so a 16 kHz mono WAV
 //! can be turned into one, and reports the duration the message must advertise.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use std::path::Path;
 
 pub const SAMPLE_RATE: u32 = 16_000;
