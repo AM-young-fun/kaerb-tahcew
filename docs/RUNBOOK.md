@@ -26,6 +26,10 @@ The QR is a file, so it does not matter that the console has scrolled:
 Scan it with WeChat. The device will show up as `Mia's MacBookPro` (or whatever
 `state\device-name.txt` holds) rather than `wxapi`.
 
+\GET /api/status\ also reports \login_phase\ - \pending\, \scanned\ or
+\pproved\ - so a script can tell 'not scanned yet' from 'waiting for you to
+confirm' without reading the console.
+
 A challenge lives about **three minutes** and the service then answers -2007,
 so the file is replaced that often; polling the last six keeps detecting a scan
 on them, but it does not revive an expired code. **Read login-qr.png right

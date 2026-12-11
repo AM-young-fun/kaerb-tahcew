@@ -10,7 +10,7 @@ $ wxapi --state-dir ./state --port 8765
   <QR + login link printed in the console>
   scan it with WeChat once, then:
 
-  GET  /api/status                      # account, counts, challenge age
+  GET  /api/status                      # account, counts, challenge age, scan phase
   GET  /api/qr                          # the current challenge, image/png
   GET  /api/chats                       # conversations + unread counts
   GET  /api/contacts      ?refresh=1    # address book
