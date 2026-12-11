@@ -6,6 +6,8 @@
 #   scripts\run.ps1 -Contact Somebody  a different first-contact test target
 #   scripts\run.ps1 -NoBuild           reuse the existing binary
 #   scripts\run.ps1 -NoVerify          only the read-only self check
+#   scripts\run.ps1 -DeviceName MY-PC -DeviceType 'Windows 10'
+#                                      what the phone lists this login as
 #
 # The QR is printed in the console, written to .wxapi\login-qr.png, and its link
 # to .wxapi\login-link.txt. It stays scannable across restarts.
@@ -14,6 +16,10 @@ param(
     [int] $Port = 8765,
     [string] $StateDir = 'state',
     [string] $Contact = '张三',
+    # What the phone will list this login as. Baked into the first login, so set
+    # them before scanning.
+    [string] $DeviceName,
+    [string] $DeviceType,
     [string] $Media,
     [switch] $NoBuild,
     [switch] $NoVerify
@@ -36,6 +42,8 @@ if (-not $NoVerify) {
     $serverArgs += @('--verify', '--contact', $Contact)
 }
 if ($Media) { $serverArgs += @('--media', $Media) }
+if ($DeviceName) { $serverArgs += @('--device-name', $DeviceName) }
+if ($DeviceType) { $serverArgs += @('--device-type', $DeviceType) }
 
 Write-Host "wxapi $($serverArgs -join ' ')"
 & $exe @serverArgs

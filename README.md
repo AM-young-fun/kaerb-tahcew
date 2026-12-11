@@ -15,6 +15,17 @@ scripts\run.ps1                 # build if needed, then print the QR and wait
 # tap confirm on the phone - the console then does the rest by itself
 ```
 
+The phone will list the login as a new device. `--device-name` and `--device-type`
+choose what it says, so it can read like your own machine rather than a random one:
+
+```powershell
+scripts\run.ps1 -DeviceName "MY-PC" -DeviceType "Windows 10"
+```
+
+(Windows-gnu only: that script forwards them; on Linux pass them to `wxapi`
+directly. The name and type are baked into the first login, so set them before
+scanning.)
+
 After the scan the process runs a read-only self check and then sends exactly four
 messages to 张三 (text, image, video, voice), printing a receipt for each and
 finally confirming the conversation carries them. Nothing else is touched, so no
