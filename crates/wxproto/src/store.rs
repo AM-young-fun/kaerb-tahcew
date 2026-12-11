@@ -57,6 +57,26 @@ impl AccountStore {
         Ok(state)
     }
 
+    pub fn pending_qr_path(&self) -> PathBuf {
+        self.root.join("pending-qr.json")
+    }
+
+    pub fn save_qr(&self, qr: &crate::client::PendingQr) -> Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        let tmp = self.pending_qr_path().with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(qr)?)?;
+        std::fs::rename(&tmp, self.pending_qr_path())?;
+        Ok(())
+    }
+
+    pub fn load_qr(&self) -> Option<crate::client::PendingQr> {
+        serde_json::from_slice(&std::fs::read(self.pending_qr_path()).ok()?).ok()
+    }
+
+    pub fn clear_qr(&self) {
+        let _ = std::fs::remove_file(self.pending_qr_path());
+    }
+
     pub fn pending_auth_path(&self) -> PathBuf {
         self.root.join("pending-auth.json")
     }

@@ -82,6 +82,9 @@ pub struct AccountState {
     /// Empty until a session renewal upgrades the account to main keys.
     pub request_key: Vec<u8>,
     pub response_key: Vec<u8>,
+    /// AuthSect field 4. Lets a later run renew instead of re-scanning.
+    #[serde(default)]
+    pub auto_auth_key: Vec<u8>,
     pub key_info: Vec<u8>,
     pub long_host: String,
     pub short_host: String,
@@ -102,7 +105,8 @@ impl AccountState {
             self.cookie.len() <= 15
                 && self.session_key.len() == 16
                 && ((self.request_key.is_empty() && self.response_key.is_empty())
-                    || (self.request_key.len() == 24 && self.response_key.len() == 24)),
+                    || (self.request_key.len() == 24 && self.response_key.len() == 24))
+                && self.auto_auth_key.len() <= 1024 * 1024,
             "invalid native account keys"
         );
         Ok(())
@@ -129,6 +133,7 @@ pub(crate) fn test_state() -> AccountState {
         session_key: vec![0u8; 16],
         request_key: vec![],
         response_key: vec![],
+        auto_auth_key: vec![],
         key_info: vec![],
         long_host: DEFAULT_LONG_HOST.into(),
         short_host: DEFAULT_SHORT_HOST.into(),
@@ -206,6 +211,51 @@ impl LoginAttempt {
             "https://login.weixin.qq.com/l/{}",
             base64::engine::general_purpose::STANDARD.encode(&self.identifier)
         )
+    }
+}
+
+/// A live, not-yet-scanned challenge. Persisting it means a restart does not
+/// invalidate the QR the user already has open.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingQr {
+    pub device: DeviceProfile,
+    pub computer_name: String,
+    pub identifier: Vec<u8>,
+    pub notify_key: Vec<u8>,
+    pub cookie: Vec<u8>,
+    /// Unix seconds when the challenge was created; used to age it out.
+    pub created_unix: u64,
+}
+
+impl PendingQr {
+    pub fn capture(attempt: &LoginAttempt, created_unix: u64) -> Self {
+        Self {
+            device: attempt.device.clone(),
+            computer_name: attempt.computer_name.clone(),
+            identifier: attempt.identifier.clone(),
+            notify_key: attempt.notify_key.clone(),
+            cookie: attempt.cookie.clone(),
+            created_unix,
+        }
+    }
+
+    /// Rebuild the attempt. The PNG is not stored here: the caller keeps the
+    /// image on disk and reuses it.
+    pub fn attempt(&self) -> Result<LoginAttempt> {
+        LoginAttempt::restore(
+            self.device.clone(),
+            self.computer_name.clone(),
+            self.identifier.clone(),
+            self.notify_key.clone(),
+            self.cookie.clone(),
+            LoginStatus::Pending,
+            None,
+            None,
+        )
+    }
+
+    pub fn age_seconds(&self, now_unix: u64) -> u64 {
+        now_unix.saturating_sub(self.created_unix)
     }
 }
 
@@ -301,6 +351,14 @@ impl Client {
 
     pub fn account(&self) -> Option<AccountState> {
         self.inner.account.lock().unwrap().clone()
+    }
+
+    /// Bind a loaded account to this client, following its saved IDC pair.
+    pub fn adopt(&self, state: AccountState) -> Result<()> {
+        state.validate()?;
+        self.set_hosts(&state.long_host.clone(), &state.short_host.clone())?;
+        *self.inner.account.lock().unwrap() = Some(state);
+        Ok(())
     }
 
     pub fn require_account(&self) -> Result<AccountState> {
@@ -591,7 +649,15 @@ impl Client {
             }
             ensure!(code == 0, "account authentication returned {code}");
             let (long_host, short_host) = self.hosts();
-            let account = reduce_auth(&reply, &inner, &attempt.device, &cookie, &long_host, &short_host)?;
+            let account = reduce_auth(
+                &reply,
+                &inner,
+                &attempt.device,
+                &cookie,
+                None,
+                &long_host,
+                &short_host,
+            )?;
             account.validate()?;
             *self.inner.account.lock().unwrap() = Some(account.clone());
             attempt.status = LoginStatus::Approved;
@@ -601,6 +667,42 @@ impl Client {
     }
 
     // ------------------------------------------------------------------ read
+
+    /// Renew a saved session with `secautoauth`; no phone needed. Returns the
+    /// refreshed account, which the caller must persist.
+    pub async fn renew(&self, computer_name: &str) -> Result<AccountState> {
+        let previous = self.require_account()?;
+        ensure!(
+            !previous.auto_auth_key.is_empty(),
+            "no saved auto-auth token to renew with"
+        );
+        let inner = Ecdh::generate_for(Curve::P224)?;
+        let request = wire::auto_auth(&previous, &inner.public()?, computer_name)?;
+        let (reply, cookie) = self
+            .prelogin(
+                763,
+                "/cgi-bin/micromsg-bin/secautoauth",
+                &request,
+                &previous.cookie,
+            )
+            .await?;
+        let f = p::decode(&reply)?;
+        let code = p::base_code(&f)?;
+        ensure!(code == 0, "secautoauth returned {code}");
+        let (long_host, short_host) = self.hosts();
+        let account = reduce_auth(
+            &reply,
+            &inner,
+            &previous.device,
+            &cookie,
+            Some(&previous),
+            &long_host,
+            &short_host,
+        )?;
+        account.validate()?;
+        *self.inner.account.lock().unwrap() = Some(account.clone());
+        Ok(account)
+    }
 
     /// One NewSync page. Pass the committed cursor; persist the returned one.
     pub async fn sync(&self, cursor: &[u8]) -> Result<SyncBatch> {
@@ -737,25 +839,55 @@ fn primary_local_ipv4() -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reduce_auth(
     plain: &[u8],
     inner: &Ecdh,
     device: &DeviceProfile,
     cookie: &[u8],
+    previous: Option<&AccountState>,
     long_host: &str,
     short_host: &str,
 ) -> Result<AccountState> {
     let f = p::decode(plain)?;
     ensure!(p::base_code(&f)? == 0, "rejected auth response");
     let mask = u32::try_from(p::scalar(&f, 2)?)?;
-    ensure!(mask & 1 != 0, "auth response has no key section");
-    let auth = p::data(&f, 3)?;
-    let a = p::decode(auth)?;
-    let uin = u32::try_from(p::scalar(&a, 1)?)?;
-    ensure!(uin != 0, "auth UIN missing");
-    let (session, request_key, response_key) = account_keys(inner, auth)?;
+    // A renewal (secautoauth) may come back without a key section: the existing
+    // session keys stay valid, only the cookie and identity are refreshed.
+    if mask & 1 == 0 {
+        ensure!(previous.is_some(), "auth response has no key section");
+    }
+    let (uin, session, request_key, response_key, auto_auth_key, key_info) = if mask & 1 != 0 {
+        let auth = p::data(&f, 3)?;
+        let a = p::decode(auth)?;
+        let uin = u32::try_from(p::scalar(&a, 1)?)?;
+        ensure!(uin != 0, "auth UIN missing");
+        let keys = account_keys(inner, auth)?;
+        let token = p::optional_data(&a, 4)?
+            .map(p::unbuffer)
+            .transpose()?
+            .unwrap_or_default();
+        let key_info = p::optional_data(&a, 10)?
+            .map(p::unbuffer)
+            .transpose()?
+            .unwrap_or_default();
+        (uin, keys.0, keys.1, keys.2, token, key_info)
+    } else {
+        let previous = previous.expect("checked above");
+        ensure!(previous.uin != 0, "renewal has no previous UIN");
+        (
+            previous.uin,
+            previous.session_key.clone(),
+            previous.request_key.clone(),
+            previous.response_key.clone(),
+            previous.auto_auth_key.clone(),
+            previous.key_info.clone(),
+        )
+    };
 
-    let mut own_username = String::new();
+    let mut own_username = previous
+        .map(|p| p.own_username.clone())
+        .unwrap_or_default();
     if let Some(account) = p::optional_data(&f, 4)? {
         let account = p::decode(account)?;
         if let Some(name) = p::optional_data(&account, 1)? {
@@ -763,10 +895,6 @@ fn reduce_auth(
         }
     }
     ensure!(!own_username.is_empty(), "auth response has no account name");
-    let key_info = p::optional_data(&a, 10)?
-        .map(p::unbuffer)
-        .transpose()?
-        .unwrap_or_default();
 
     let state = AccountState {
         device: device.clone(),
@@ -776,6 +904,7 @@ fn reduce_auth(
         session_key: session,
         request_key,
         response_key,
+        auto_auth_key,
         key_info,
         long_host: long_host.to_string(),
         short_host: short_host.to_string(),
