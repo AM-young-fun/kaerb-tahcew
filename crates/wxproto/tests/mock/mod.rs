@@ -915,7 +915,9 @@ fn voice_ack(request: &[u8]) -> Result<Vec<u8>> {
         p::uint(3, p::scalar(&f, 3)?),
         p::uint(4, p::scalar(&f, 4)?),
         p::uint(5, 0),
-        p::uint(7, p::scalar(&f, 7)?),
+        // Field 7 is the server message id on a non-final range; the final one
+        // reports it at field 12 instead.
+        p::uint(7, if final_range { 0 } else { 77_000_003 }),
         p::uint(8, 0),
         p::uint(9, u64::from(!final_range)),
         p::bytes(10, &p::message(&[p::uint(1, 0)])?),

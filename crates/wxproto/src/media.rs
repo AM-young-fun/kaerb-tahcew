@@ -823,6 +823,49 @@ pub async fn send_video(
     })
 }
 
+/// One `uploadvoice` range request, in the documented field order.
+#[allow(clippy::too_many_arguments)]
+fn voice_range_request(
+    state: &crate::client::AccountState,
+    destination: &str,
+    client_id: &str,
+    duration_ms: u32,
+    created_at: u32,
+    chunk: &[u8],
+    start: usize,
+    end: usize,
+    final_range: bool,
+    message_id: u32,
+) -> Result<Vec<u8>> {
+    let mut fields = vec![
+        p::bytes(1, state.own_username.as_bytes()),
+        p::bytes(2, destination.as_bytes()),
+        p::uint(3, start as u64),
+        p::uint(4, (end - start) as u64),
+        p::bytes(5, client_id.as_bytes()),
+    ];
+    // Only ranges after the first carry it.
+    if message_id != 0 {
+        fields.push(p::uint(6, u64::from(message_id)));
+    }
+    fields.extend([
+        p::uint(7, u64::from(duration_ms)),
+        p::bytes(8, &p::buffer(chunk)),
+        p::uint(9, u64::from(final_range)),
+        p::bytes(10, &base_request(&state.device, state.uin, 0)?),
+        p::uint(11, 0),
+        p::uint(13, 4),
+        p::uint(15, 0),
+        p::uint(16, 0),
+        p::uint(17, u64::from(created_at)),
+    ]);
+    if start == 0 {
+        fields.push(p::bytes(18, &p::buffer(client_id.as_bytes())));
+    }
+    fields.push(p::bytes(21, &[]));
+    p::message(&fields)
+}
+
 /// Send a voice note. `path` must be a SILK stream (`#!SILK_V3`), which
 /// [`crate::silk::encode_wav`] can produce from a 16 kHz mono WAV.
 pub async fn send_voice(
@@ -861,32 +904,18 @@ pub async fn send_voice(
     let mut message_id: u32 = 0;
     for (index, (start, end)) in ranges.into_iter().enumerate() {
         let final_range = index + 1 == total;
-        let mut fields = vec![
-            p::bytes(1, state.own_username.as_bytes()),
-            p::bytes(2, destination.as_bytes()),
-            p::uint(3, start as u64),
-            p::uint(4, (end - start) as u64),
-            p::bytes(5, client_id.as_bytes()),
-        ];
-        if message_id != 0 {
-            fields.push(p::uint(6, u64::from(message_id)));
-        }
-        fields.extend([
-            p::uint(7, u64::from(duration_ms)),
-            p::bytes(8, &p::buffer(&encoded[start..end])),
-            p::uint(9, u64::from(final_range)),
-            p::bytes(10, &base_request(&state.device, state.uin, 0)?),
-            p::uint(11, 0),
-            p::uint(13, 4),
-            p::uint(15, 0),
-            p::uint(16, 0),
-            p::uint(17, u64::from(created_at)),
-        ]);
-        if start == 0 {
-            fields.push(p::bytes(18, &p::buffer(client_id.as_bytes())));
-        }
-        fields.push(p::bytes(21, &[]));
-        let body = p::message(&fields)?;
+        let body = voice_range_request(
+            &state,
+            destination,
+            &client_id,
+            duration_ms,
+            created_at,
+            &encoded[start..end],
+            start,
+            end,
+            final_range,
+            message_id,
+        )?;
         let reply = client
             .rpc(127, "/cgi-bin/micromsg-bin/uploadvoice", &body)
             .await?;
@@ -901,6 +930,20 @@ pub async fn send_voice(
         }
         if !final_range {
             ensure!(p::scalar(&f, 9)? == 0, "server did not ask for more ranges");
+            // A non-final range reports the server message id at field 7, and
+            // every later range has to carry it at field 6 - otherwise a note
+            // long enough to need two ranges uploads without an id. The id must
+            // also never change once it appears.
+            let reported = u32::try_from(p::scalar(&f, 7)?)?;
+            if reported != 0 {
+                if message_id != 0 {
+                    ensure!(
+                        message_id == reported,
+                        "voice message id changed mid-upload"
+                    );
+                }
+                message_id = reported;
+            }
         }
         if final_range {
             let id = p::scalar(&f, 12)?;
@@ -965,6 +1008,57 @@ mod tests {
     /// The documented image key set must actually be produced, and the inline
     /// groups must appear only on the first chunk. This runs without a network
     /// round trip, which is the point of splitting `upload_fields` out.
+    #[test]
+    fn voice_range_carries_the_id_only_on_later_ranges() {
+        let state = crate::client::test_state();
+        let build = |start: usize, end: usize, final_range: bool, message_id: u32| {
+            voice_range_request(
+                &state,
+                "peer@chatroom",
+                "voiceclientid123456",
+                1_000,
+                1_700_000_000,
+                &[1u8, 2, 3],
+                start,
+                end,
+                final_range,
+                message_id,
+            )
+            .unwrap()
+        };
+        let numbers = |request: &[u8]| {
+            p::decode(request)
+                .unwrap()
+                .iter()
+                .map(|f| f.number)
+                .collect::<Vec<u32>>()
+        };
+
+        // The first range: no field 6 (nothing to refer back to) and the wrapped
+        // client id at 18.
+        let first = build(0, 3, false, 0);
+        assert_eq!(
+            numbers(&first),
+            vec![1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 13, 15, 16, 17, 18, 21]
+        );
+        let f = p::decode(&first).unwrap();
+        assert_eq!(p::scalar(&f, 3).unwrap(), 0, "offset");
+        assert_eq!(p::scalar(&f, 4).unwrap(), 3, "length");
+        assert_eq!(p::scalar(&f, 9).unwrap(), 0, "not final");
+        assert_eq!(p::scalar(&f, 13).unwrap(), 4, "voice format is SILK");
+
+        // A later range: the id at 6, no field 18, and the end flag.
+        let later = build(3, 6, true, 99);
+        assert_eq!(
+            numbers(&later),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 16, 17, 21]
+        );
+        let f = p::decode(&later).unwrap();
+        assert_eq!(p::scalar(&f, 6).unwrap(), 99, "the id from the earlier range");
+        assert_eq!(p::scalar(&f, 3).unwrap(), 3, "offset advances");
+        assert_eq!(p::scalar(&f, 9).unwrap(), 1, "final");
+    }
+
     #[test]
     fn image_upload_carries_the_documented_key_set() {
         let config = CdnConfig {
