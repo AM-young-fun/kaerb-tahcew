@@ -1129,7 +1129,17 @@ async fn offline_session_against_the_mock() -> Result<()> {
     assert_eq!(roster.members.len(), 2);
     assert_eq!(roster.display_names[0].as_deref(), Some("群内显示名"));
 
-    // 8. the media path: CDN credentials, a probe that sends nothing, then the
+    // 8. a group destination goes down exactly the same path, only the
+    //    recipient differs - which is the whole point of `@chatroom`
+    let receipt = client.send_text(ROOM, "hi group").await?;
+    assert!(receipt.accepted);
+    assert!(receipt.destination_matches && receipt.client_id_matches);
+    assert_eq!(
+        mock.state.lock().unwrap().sent_text.last().map(String::as_str),
+        Some("hi group")
+    );
+
+    // 9. the media path: CDN credentials, a probe that sends nothing, then the
     //    three media submits.
     let image_path = std::env::temp_dir().join("wxproto-mock-selftest.png");
     image::DynamicImage::new_rgb8(320, 240).save_with_format(&image_path, image::ImageFormat::Png)?;
@@ -1144,6 +1154,10 @@ async fn offline_session_against_the_mock() -> Result<()> {
 
     let video_path = std::env::temp_dir().join("wxproto-mock-selftest.mp4");
     std::fs::write(&video_path, vec![0u8; 40_000])?;
+    // a group image, same pipeline
+    let outcome = wxproto::media::send_image(&client, ROOM, &image_path).await?;
+    assert!(outcome.accepted);
+
     let outcome = wxproto::media::send_video(&client, PEER, &video_path, 3).await?;
     assert!(outcome.accepted);
     assert_eq!(outcome.message_type, 43);

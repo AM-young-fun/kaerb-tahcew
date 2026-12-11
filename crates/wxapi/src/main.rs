@@ -104,6 +104,13 @@ impl LocalState {
                 }
             }
             let peer = message.peer.clone();
+            // The sync decoder already derives this from the sender, but own
+            // identity is known here too - and the sender is the authority.
+            let outgoing = if self.own_username.is_empty() {
+                message.outgoing
+            } else {
+                message.from == self.own_username
+            };
             let is_group = wxproto::wire::is_group_id(&peer);
             let text = describe(message);
             let display = self.display_for(&peer);
@@ -123,7 +130,7 @@ impl LocalState {
             };
             {
                 let entry = &mut self.chats[index];
-                if !message.outgoing {
+                if !outgoing {
                     entry.unread = entry.unread.saturating_add(1);
                 }
                 if message.created_at >= entry.last_at {
@@ -135,7 +142,7 @@ impl LocalState {
             self.messages.push(StoredMessage {
                 peer: peer.clone(),
                 from: message.from.clone(),
-                outgoing: message.outgoing,
+                outgoing,
                 message_type: message.message_type,
                 text,
                 at: message.created_at,
@@ -1366,6 +1373,91 @@ mod resolve_tests {
             chats: Vec::new(),
             messages: Vec::new(),
         }
+    }
+
+
+    fn add_message(peer: &str, from: &str, body: &str, kind: i32, at: u32) -> wxproto::wire::AddMessage {
+        wxproto::wire::AddMessage {
+            from: from.to_string(),
+            to: "me".to_string(),
+            peer: peer.to_string(),
+            outgoing: from == "me",
+            server_message_id: Some(at.to_string()),
+            message_type: kind,
+            content: body.as_bytes().to_vec(),
+            content_text: Some(body.to_string()),
+            created_at: at,
+            sequence: None,
+        }
+    }
+
+    fn read_control(peer: &str) -> wxproto::wire::AddMessage {
+        add_message(
+            peer,
+            peer,
+            &format!(
+                r#"<msg><op id="5"><username>{peer}</username><name>lastMessage</name><arg>{{"messageSvrId":"1","MsgCreateTime":"1"}}</arg></op></msg>"#
+            ),
+            51,
+            1_700_000_500,
+        )
+    }
+
+    #[test]
+    fn ingest_counts_unread_and_only_a_read_control_clears_it() {
+        let mut state = local(&[("wxid_a", Some("A"), None)]);
+        state.ingest(&[
+            add_message("wxid_a", "wxid_a", "one", 1, 1_700_000_000),
+            add_message("wxid_a", "wxid_a", "two", 1, 1_700_000_001),
+        ]);
+        assert_eq!(state.chats.len(), 1);
+        assert_eq!(state.chats[0].unread, 2);
+        assert_eq!(state.chats[0].last_text, "two");
+        assert_eq!(state.chats[0].last_at, 1_700_000_001);
+
+        // our own message updates the thread but is not unread
+        state.ingest(&[add_message("wxid_a", "me", "mine", 1, 1_700_000_002)]);
+        assert_eq!(state.chats[0].unread, 2);
+
+        // a conflicting outgoing flag is recomputed from the sender, not trusted
+        let mut mislabelled = add_message("wxid_a", "wxid_a", "three", 1, 1_700_000_003);
+        mislabelled.outgoing = true;
+        state.ingest(&[mislabelled]);
+        assert_eq!(state.chats[0].unread, 3);
+
+        // the counterpart's read control is the only thing that clears it
+        state.ingest(&[read_control("wxid_a")]);
+        assert_eq!(state.chats.len(), 1, "a control must not create a thread");
+        assert_eq!(state.chats[0].unread, 0);
+
+        // a control for a thread that does not exist yet is harmless
+        state.ingest(&[read_control("wxid_unknown")]);
+        assert_eq!(state.chats.len(), 1);
+    }
+
+    #[test]
+    fn ingest_marks_groups_and_survives_a_missing_contact() {
+        let mut state = local(&[]);
+        state.ingest(&[
+            add_message("1234@chatroom", "wxid_a", "hi all", 1, 1_700_000_000),
+            add_message("wxid_b", "wxid_b", "pic", 3, 1_700_000_001),
+        ]);
+        assert_eq!(state.chats.len(), 2);
+        let group = state
+            .chats
+            .iter()
+            .find(|c| c.peer == "1234@chatroom")
+            .expect("group thread");
+        assert!(group.is_group);
+        // an unknown sender still gets a readable label
+        assert_eq!(group.display, "1234@chatroom");
+        let image = state.chats.iter().find(|c| c.peer == "wxid_b").unwrap();
+        assert_eq!(image.display, "wxid_b", "no contact means fall back to the id");
+        assert!(image.last_text.contains("图片") || image.last_text.contains("["));
+        assert_eq!(state.chats.iter().map(|c| c.unread).sum::<u32>(), 2);
+
+        // the list is newest first
+        assert_eq!(state.chats[0].peer, "wxid_b");
     }
 
     #[test]
