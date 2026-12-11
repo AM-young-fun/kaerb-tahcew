@@ -5,6 +5,10 @@
 #   scripts\rehearse.ps1            # build if needed, then rehearse
 #   scripts\rehearse.ps1 -NoBuild   # reuse the binaries
 #
+# The checks have teeth: setting the mock's echo_budget or qr_budget to zero reddens
+# exactly the matching check ("the event stream pushed a message", "a failed first
+# challenge was retried") and nothing else - tried once, on purpose.
+#
 # Expects this to print, in order: a login link, the scan/approval lines, the
 # read-only self check, four accepted sends and the round-trip line.
 param([switch]$NoBuild)
