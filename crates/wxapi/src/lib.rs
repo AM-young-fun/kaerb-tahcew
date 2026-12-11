@@ -1107,6 +1107,9 @@ struct Cli {
     contact: String,
     /// After the text: probe the CDN upload and send this image too.
     media: Option<String>,
+    /// After the text: also send a synthesised image and voice note, so one scan
+    /// covers more than text.
+    self_media: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -1119,6 +1122,7 @@ fn parse_cli() -> Cli {
     let mut verify = false;
     let mut contact = "张三".to_string();
     let mut media = None;
+    let mut self_media = true;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1155,14 +1159,17 @@ fn parse_cli() -> Cli {
                 contact = args[i + 1].clone();
                 i += 2;
             }
-            "--media" if i + 1 < args.len() => {
+            "--text-only" => self_media = false,
+        "--self-media" => self_media = true,
+        "--media" if i + 1 < args.len() => {
                 media = Some(args[i + 1].clone());
                 i += 2;
             }
             "--help" | "-h" => {
                 println!(
                     "wxapi [--state-dir DIR] [--port PORT] [--long-host H] [--short-host H]\n\
-                     \t[--device-name NAME] [--device-type TYPE] [--verify] [--contact NAME] [--media IMAGE]"
+                     \t[--device-name NAME] [--device-type TYPE] [--verify] [--contact NAME] [--media IMAGE]
+	[--text-only]"
                 );
                 std::process::exit(0);
             }
@@ -1182,6 +1189,7 @@ fn parse_cli() -> Cli {
         verify,
         contact,
         media,
+        self_media,
     }
 }
 
@@ -1227,7 +1235,12 @@ pub async fn main() -> Result<()> {
 
     let own = client.account().map(|a| a.own_username).unwrap_or_default();
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
-    let verify_cfg = (cli.verify, cli.contact.clone(), cli.media.clone());
+    let verify_cfg = (
+        cli.verify,
+        cli.contact.clone(),
+        cli.media.clone(),
+        cli.self_media,
+    );
     let qr_png = Arc::new(Mutex::new(None::<Vec<u8>>));
     let login_link = Arc::new(Mutex::new(None::<String>));
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1271,7 +1284,18 @@ pub async fn main() -> Result<()> {
             }
             *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
             if verify_cfg.0 {
-                verify(&client, &state, &store, &verify_cfg.1, verify_cfg.2.as_deref()).await;
+                if verify_cfg.3 {
+                println!("（会发 3 条：文本 + 合成图片 + 合成语音；--text-only 只发文本）");
+            }
+            verify(
+                &client,
+                &state,
+                &store,
+                &verify_cfg.1,
+                verify_cfg.2.as_deref(),
+                verify_cfg.3,
+            )
+            .await;
             } else {
                 self_check(&client, &state, &store).await;
             }
@@ -1403,6 +1427,25 @@ pub async fn media_self_check(client: &Client) {
     }
 }
 
+/// A small gradient, so the thumbnail is not a flat colour.
+fn synthesized_image(path: &std::path::Path) -> Result<()> {
+    let image = image::RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([x as u8, y as u8, (x / 2 + y / 2) as u8])
+    });
+    image::DynamicImage::ImageRgb8(image).save_with_format(path, image::ImageFormat::Png)?;
+    Ok(())
+}
+
+/// One second of a 440 Hz tone at 16 kHz mono, encoded as SILK.
+fn synthesized_voice(path: &std::path::Path) -> Result<()> {
+    let pcm: Vec<i16> = (0..16_000)
+        .map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 440.0 / 16_000.0).sin() * 8_000.0) as i16)
+        .collect();
+    let silk = wxproto::silk::encode_pcm(&pcm)?;
+    std::fs::write(path, silk)?;
+    Ok(())
+}
+
 /// Run the ordered walkthrough automatically once logged in: read-only self
 /// check, then exactly one text to `contact`, then optionally one image.
 /// Nothing else is touched, so a group is never reached by surprise.
@@ -1412,6 +1455,7 @@ pub async fn verify(
     store: &AccountStore,
     contact: &str,
     media_path: Option<&str>,
+    self_media: bool,
 ) {
     println!("\n===== 自动验收 / automated verification =====");
     self_check(client, state, store).await;
@@ -1451,6 +1495,37 @@ pub async fn verify(
         ),
         Ok(receipt) => println!("!! 文本被拒 / text rejected: {receipt:?}"),
         Err(e) => println!("!! 文本发送失败 / text failed: {e:#}"),
+    }
+
+    if self_media {
+        // Two more messages, both generated here, so one scan covers text, image
+        // and voice instead of text alone. Video needs a real mp4, so it stays
+        // manual.
+        let dir = app_qr_dir();
+        let image_path = dir.join("selftest-send.png");
+        let voice_path = dir.join("selftest-send.silk");
+        match synthesized_image(&image_path) {
+            Ok(()) => match media::send_image(client, &target, &image_path).await {
+                Ok(outcome) if outcome.accepted => println!(
+                    "图片已发送并确认 / image accepted: id={:?} {} 字节",
+                    outcome.server_message_id, outcome.uploaded_bytes
+                ),
+                Ok(outcome) => println!("!! 图片被拒 / image rejected: {outcome:?}"),
+                Err(e) => println!("!! 图片发送失败 / image failed: {e:#}"),
+            },
+            Err(e) => println!("!! 无法生成自检图片 / cannot synthesise the image: {e:#}"),
+        }
+        match synthesized_voice(&voice_path) {
+            Ok(()) => match media::send_voice(client, &target, &voice_path, 1_000).await {
+                Ok(outcome) if outcome.accepted => println!(
+                    "语音已发送并确认 / voice accepted: id={:?} {} 字节",
+                    outcome.server_message_id, outcome.uploaded_bytes
+                ),
+                Ok(outcome) => println!("!! 语音被拒 / voice rejected: {outcome:?}"),
+                Err(e) => println!("!! 语音发送失败 / voice failed: {e:#}"),
+            },
+            Err(e) => println!("!! 无法生成自检语音 / cannot synthesise the voice note: {e:#}"),
+        }
     }
 
     if let Some(path) = media_path {

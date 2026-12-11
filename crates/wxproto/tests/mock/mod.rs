@@ -63,6 +63,9 @@ pub struct State {
     pub lan_uploads: usize,
     /// What the mock saw the client send, for the test to assert on.
     pub sent_text: Vec<String>,
+    /// How many `uploadmsgimg` and `uploadvoice` calls arrived.
+    pub sent_images: usize,
+    pub sent_voices: usize,
 }
 
 pub struct Mock {
@@ -527,10 +530,16 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 503 => poll_reply(mock)?,
                 22312 => {
                     mock.state.lock().unwrap().lan_uploads += 1;
-                    p::message(&[
-                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
-                        p::bytes(2, b"mock-lan-token"),
-                    ])?
+                    // The live shape: ret and an SKString token, both inside
+                    // field 1. A raw token at field 2 is what the spec sketched
+                    // and it fails to decode.
+                    p::message(&[p::bytes(
+                        1,
+                        &p::message(&[
+                            p::uint(1, 0),
+                            p::bytes(2, &p::bytes(1, b"mock-lan-token")),
+                        ])?,
+                    )])?
                 }
                 _ => {
                     // the first credential exchange asks the client to switch
@@ -582,9 +591,15 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 8674 => contact_sync_reply()?,
                 551 => room_reply(&body)?,
                 379 => cdn_reply(mock)?,
-                110 => media_ack(&body, 10)?,
+                110 => {
+                    mock.state.lock().unwrap().sent_images += 1;
+                    media_ack(&body, 10)?
+                }
                 149 => media_ack(&body, 6)?,
-                127 => voice_ack(&body)?,
+                127 => {
+                    mock.state.lock().unwrap().sent_voices += 1;
+                    voice_ack(&body)?
+                }
                 other => anyhow::bail!("the mock has no handler for cgi {other}"),
             };
             let encrypted = cbc_encrypt(&reply_plain, &session)?;
