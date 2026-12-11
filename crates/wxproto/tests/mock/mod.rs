@@ -57,6 +57,8 @@ pub struct State {
     pub poll_calls: usize,
     pub sync_calls: usize,
     pub cdn_auth_key: Vec<u8>,
+    /// How many `/uploadv3` bodies the CDN carrier answered.
+    pub cdn_uploads: usize,
     pub auth_calls: usize,
     pub lan_uploads: usize,
     /// What the mock saw the client send, for the test to assert on.
@@ -411,7 +413,8 @@ async fn serve_short_link(body: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
 
 /// The CDN carrier: plaintext HTTP on 443 with a sorted key/value body.
 /// Replies `retcode = 0` plus a stable `fileid`, echoing the range back.
-async fn serve_cdn(stream: &mut TcpStream) -> Result<()> {
+async fn serve_cdn(stream: &mut TcpStream, mock: &Arc<Mock>) -> Result<()> {
+    mock.state.lock().unwrap().cdn_uploads += 1;
     let body = read_http(stream).await?;
     let mut fields = std::collections::BTreeMap::new();
     let mut offset = 0usize;
@@ -488,18 +491,22 @@ pub async fn start(mock: Arc<Mock>) -> Result<(tokio::task::JoinHandle<()>, toki
             }
         })
     };
-    let serving_cdn = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = cdn_listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                if let Err(e) = serve_cdn(&mut stream).await {
-                    eprintln!("mock cdn: {e:#}");
-                }
-            });
-        }
-    });
+    let serving_cdn = {
+        let mock = mock.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = cdn_listener.accept().await else {
+                    return;
+                };
+                let mock = mock.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_cdn(&mut stream, &mock).await {
+                        eprintln!("mock cdn: {e:#}");
+                    }
+                });
+            }
+        })
+    };
     Ok((serving, serving_cdn))
 }
 
