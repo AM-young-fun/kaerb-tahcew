@@ -1,0 +1,803 @@
+//! An offline mock of the WeChat native service, so the whole post-login path
+//! runs over real sockets with no phone and no internet.
+//!
+//! One listener on `127.0.0.1:80` answers both carriers: a first byte of `0x16`
+//! is an MMTLS handshake (long link), a `P` is a plaintext HTTP short link. The
+//! mock speaks the record layer, both envelope modes and the reply payloads for
+//! getloginqrcode / checkloginqrcode / secmanualauth / newsync / newsendmsg.
+//!
+//! The pinned server secret is overridden via `WXPROTO_PIN_OVERRIDE_PEM`, which
+//! is what lets the mock sign with a key it actually owns.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{ensure, Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use wxproto::business::{reply_pack, split};
+use wxproto::client::Client;
+use wxproto::crypto::{
+    cbc_decrypt, cbc_encrypt, envelope_open, envelope_seal, expand, hmac, inflate, md5, random,
+    sha256, Ecdh, Curve,
+};
+use wxproto::mmtls::{
+    derive_handshake_secret, frame, open_record, pack_longlink, section, seal, sized, traffic,
+    unpack_longlink, Cursor, Record, VERSION,
+};
+use wxproto::protobuf as p;
+
+const PORT: u16 = 80;
+const OWN_USERNAME: &str = "wxid_mock_self";
+const PEER: &str = "wxid_mock_peer";
+const UIN: u32 = 0x1234_5678;
+const SESSION_KEY_LEN: usize = 16;
+
+fn p256_public_point(key: &p256::SecretKey) -> Result<Vec<u8>> {
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    Ok(key.public_key().to_encoded_point(false).as_bytes().to_vec())
+}
+
+fn p256_shared_x(key: &p256::SecretKey, point: &[u8]) -> Result<Vec<u8>> {
+    let peer = p256::PublicKey::from_sec1_bytes(point)?;
+    let shared = p256::ecdh::diffie_hellman(key.to_nonzero_scalar(), peer.as_affine());
+    Ok(shared.raw_secret_bytes().to_vec())
+}
+
+#[derive(Default)]
+struct State {
+    access_psk: Option<Vec<u8>>,
+    session_key: Option<Vec<u8>>,
+    identifier: Vec<u8>,
+    notify_key: Vec<u8>,
+    poll_calls: usize,
+    sync_calls: usize,
+    /// What the mock saw the client send, for the test to assert on.
+    sent_text: Vec<String>,
+}
+
+struct Mock {
+    /// Long-term P-256 key; its PEM is pinned by the test.
+    longterm: p256::SecretKey,
+    longterm_pem: String,
+    state: Mutex<State>,
+}
+
+impl Mock {
+    fn new() -> Result<Self> {
+        use p256::pkcs8::{EncodePublicKey, LineEnding};
+        let longterm = p256::SecretKey::random(&mut rand_core::OsRng);
+        let longterm_pem = longterm.public_key().to_public_key_pem(LineEnding::LF)?;
+        Ok(Self {
+            longterm,
+            longterm_pem,
+            state: Mutex::new(State::default()),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// transport plumbing
+// ---------------------------------------------------------------------------
+
+async fn read_record(stream: &mut TcpStream) -> Result<Record> {
+    let mut header = [0u8; 5];
+    stream.read_exact(&mut header).await?;
+    let n = u16::from_be_bytes([header[3], header[4]]) as usize;
+    let mut body = vec![0u8; n];
+    stream.read_exact(&mut body).await?;
+    Ok(Record { header, body })
+}
+
+async fn read_http(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    let header_end;
+    loop {
+        ensure!(stream.read(&mut byte).await? == 1, "http closed early");
+        raw.push(byte[0]);
+        if raw.len() >= 4 && &raw[raw.len() - 4..] == b"\r\n\r\n" {
+            header_end = raw.len();
+            break;
+        }
+        ensure!(raw.len() < 8192, "oversized http headers");
+    }
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .context("no content-length")?;
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+async fn write_http_ok(stream: &mut TcpStream, body: &[u8]) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    stream.write_all(&out).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn parse_client_hello(body: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut top = Cursor::new(body);
+    let mut hello = Cursor::new(top.sized(4)?);
+    top.end()?;
+    ensure!(
+        // mirrors the builder: 01 | version LE | 01 | 0xc02b BE | random | time
+        hello.uint(1)? == 1
+            && hello.take(2)? == VERSION.to_le_bytes()
+            && hello.uint(1)? == 1
+            && hello.uint(2)? == 0xc02b,
+        "unexpected client hello"
+    );
+    hello.take(32)?;
+    hello.take(4)?;
+    // the hello wraps one extension block: 01 | section(extension)
+    let mut wrapper = Cursor::new(hello.sized(4)?);
+    hello.end()?;
+    ensure!(wrapper.uint(1)? == 1, "expected one extension block");
+    let mut inner = Cursor::new(wrapper.sized(4)?);
+    wrapper.end()?;
+    ensure!(inner.uint(2)? == 0x0010, "no key share extension");
+    let count = inner.uint(1)?;
+    ensure!(count == 2, "expected two offers");
+    for _ in 0..count {
+        let mut share = Cursor::new(inner.sized(4)?);
+        let key_id = share.uint(4)?;
+        let point = share.sized(2)?.to_vec();
+        share.end()?;
+        if key_id == 5 {
+            ensure!(point.len() == 65 && point[0] == 4, "bad client point");
+            return Ok((body.to_vec(), point));
+        }
+    }
+    anyhow::bail!("client did not offer key 5")
+}
+
+// ---------------------------------------------------------------------------
+// long link
+// ---------------------------------------------------------------------------
+
+async fn serve_handshake(stream: &mut TcpStream, mock: &Arc<Mock>) -> Result<()> {
+    let hello = read_record(stream).await?;
+    ensure!(hello.header[0] == 0x16, "expected a client hello");
+    let (hello_body, client_point) = parse_client_hello(&hello.body)?;
+
+    let server_eph = Ecdh::generate_for(Curve::P256)?;
+    let server_point = server_eph.public()?;
+    let ext = section(
+        &[
+            vec![2],
+            section(
+                &[
+                    0x0011u16.to_be_bytes().to_vec(),
+                    5u32.to_be_bytes().to_vec(),
+                    sized(&server_point)?,
+                ]
+                .concat(),
+            ),
+            section(
+                &[
+                    0x0013u16.to_be_bytes().to_vec(),
+                    1u32.to_be_bytes().to_vec(),
+                    5u32.to_be_bytes().to_vec(),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let server_hello_body = section(
+        &[
+            vec![2],
+            VERSION.to_le_bytes().to_vec(),
+            0xc02b_u16.to_be_bytes().to_vec(),
+            random::<32>()?.to_vec(),
+            // the reader takes the extension list directly: count | entries
+            ext,
+        ]
+        .concat(),
+    );
+    let mut transcript = [hello_body.clone(), server_hello_body.clone()].concat();
+
+    // ECDH with the client against the *long-term* key, so the prelogin envelope
+    // and the reply signature are consistent with the pin the client holds.
+    // the ephemeral key, because that is the point the client was offered
+    let shared_x = server_eph.derive(&client_point)?;
+    let secret = derive_handshake_secret(&shared_x)?;
+    let handshake = traffic(&secret, "handshake key expansion", &transcript)?;
+    stream.write_all(&frame(0x16, &server_hello_body)?).await?;
+
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    let signing = SigningKey::from(&mock.longterm);
+    // the client verifies over sha256(transcript), so hash it once more
+    let signature: Signature = signing.sign(&sha256(&transcript));
+    let signature_body = section(&[vec![0x0f], sized(signature.to_der().as_bytes())?].concat());
+    stream
+        .write_all(&seal(
+            0x16,
+            &signature_body,
+            &handshake.server_key,
+            &handshake.server_iv,
+            1,
+        )?)
+        .await?;
+    transcript.extend_from_slice(&signature_body);
+
+    let ticket_entry = section(
+        &[
+            vec![1],
+            3600u32.to_be_bytes().to_vec(),
+            sized(&[])?,
+            0u32.to_be_bytes().to_vec(),
+            sized(&random::<12>()?)?,
+            sized(b"opaque-ticket")?,
+        ]
+        .concat(),
+    );
+    let ticket_body = section(&[vec![4], vec![1], ticket_entry].concat());
+    let access_psk = expand(
+        &secret,
+        &[b"PSK_ACCESS".as_slice(), &sha256(&transcript)].concat(),
+        32,
+    )?;
+    stream
+        .write_all(&seal(
+            0x16,
+            &ticket_body,
+            &handshake.server_key,
+            &handshake.server_iv,
+            2,
+        )?)
+        .await?;
+    transcript.extend_from_slice(&ticket_body);
+
+    let finish = hmac(
+        &expand(&secret, b"server finished", 32)?,
+        &sha256(&transcript),
+    )?;
+    let finish_body = section(&[vec![0x14], sized(&finish)?].concat());
+    stream
+        .write_all(&seal(
+            0x16,
+            &finish_body,
+            &handshake.server_key,
+            &handshake.server_iv,
+            3,
+        )?)
+        .await?;
+
+    // the client's Finished, then its NOOP
+    let client_finish = read_record(stream).await?;
+    ensure!(client_finish.header[0] == 0x16, "expected a client finished");
+    open_record(
+        &client_finish,
+        &handshake.client_key,
+        &handshake.client_iv,
+        1,
+    )?;
+
+    let expanded = expand(
+        &secret,
+        &[b"expanded secret".as_slice(), &sha256(&transcript)].concat(),
+        32,
+    )?;
+    let app = traffic(&expanded, "application data key expansion", &transcript)?;
+    let noop = read_record(stream).await?;
+    let noop = unpack_longlink(&open_record(&noop, &app.client_key, &app.client_iv, 2)?)?;
+    ensure!(
+        noop.command == 6 && noop.sequence == u32::MAX && noop.payload.is_empty(),
+        "expected a NOOP"
+    );
+    stream
+        .write_all(&seal(
+            0x17,
+            // the reply command is the conventional 1e9 + cgi
+            &pack_longlink(0x3b9a_ca06, u32::MAX, &[])?,
+            &app.server_key,
+            &app.server_iv,
+            4,
+        )?)
+        .await?;
+
+    mock.state.lock().unwrap().access_psk = Some(access_psk);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// short link
+// ---------------------------------------------------------------------------
+
+async fn serve_short_link(body: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let access_psk = mock
+        .state
+        .lock()
+        .unwrap()
+        .access_psk
+        .clone()
+        .context("short link before a handshake")?;
+
+    let mut records = Vec::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        ensure!(body.len() - offset >= 5, "truncated early data");
+        let header: [u8; 5] = body[offset..offset + 5].try_into()?;
+        let n = u16::from_be_bytes([header[3], header[4]]) as usize;
+        ensure!(body.len() - offset - 5 >= n, "truncated early record");
+        records.push(Record {
+            header,
+            body: body[offset + 5..offset + 5 + n].to_vec(),
+        });
+        offset += 5 + n;
+    }
+    ensure!(
+        records.len() >= 3 && records[0].header[0] == 0x19 && records[1].header[0] == 0x19,
+        "unexpected early data"
+    );
+    let hello = records[0].body.clone();
+    let keys = expand(
+        &access_psk,
+        &[b"early data key expansion".as_slice(), &sha256(&hello)].concat(),
+        28,
+    )?;
+    let (key, iv) = (keys[..16].to_vec(), keys[16..].to_vec());
+    let extensions = open_record(&records[1], &key, &iv, 1)?;
+    let mut route = Vec::new();
+    for (index, record) in records[2..].iter().enumerate() {
+        // the trailing alert record is not part of the payload
+        if record.header[0] != 0x17 {
+            continue;
+        }
+        route.extend(open_record(record, &key, &iv, index as u64 + 2)?);
+    }
+
+    let mut top = Cursor::new(&route);
+    let mut inner = Cursor::new(top.sized(4)?);
+    top.end()?;
+    let path = String::from_utf8(inner.sized(2)?.to_vec())?;
+    let _host = inner.sized(2)?;
+    let payload = inner.sized(4)?.to_vec();
+    inner.end()?;
+
+    let reply = answer(&path, &payload, mock)?;
+
+    let server_hello_body = section(
+        &[
+            vec![2],
+            VERSION.to_le_bytes().to_vec(),
+            0xa8_u16.to_be_bytes().to_vec(),
+            random::<32>()?.to_vec(),
+            section(&[0u8]),
+        ]
+        .concat(),
+    );
+    let transcript = [hello, extensions, server_hello_body.clone()].concat();
+    let hk = expand(
+        &access_psk,
+        &[b"handshake key expansion".as_slice(), &sha256(&transcript)].concat(),
+        28,
+    )?;
+    let (hkey, hiv) = (hk[..16].to_vec(), hk[16..].to_vec());
+    let finish = hmac(
+        &expand(&access_psk, b"server finished", 32)?,
+        &sha256(&transcript),
+    )?;
+    let finish_body = section(&[vec![0x14], sized(&finish)?].concat());
+
+    let mut wire = frame(0x16, &server_hello_body)?;
+    wire.extend(seal(0x16, &finish_body, &hkey, &hiv, 1)?);
+    let mut sequence = 2u64;
+    for chunk in reply.chunks(60_000) {
+        wire.extend(seal(0x17, chunk, &hkey, &hiv, sequence)?);
+        sequence += 1;
+    }
+    wire.extend(seal(0x15, &section(&[0, 1, 1]), &hkey, &hiv, sequence)?);
+    Ok(wire)
+}
+
+// ---------------------------------------------------------------------------
+// request dispatch
+// ---------------------------------------------------------------------------
+
+fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let envelope = split(request)?;
+    let cgi = u16::try_from(envelope.cgi)?;
+    match cgi {
+        // prelogin envelope, mode 12
+        502 | 503 | 252 => {
+            let (plain, ctx) = open_prelogin(request, mock)?;
+            let reply_plain = match cgi {
+                502 => qr_reply(mock)?,
+                503 => poll_reply(mock)?,
+                _ => auth_reply(&plain, mock)?,
+            };
+            build_prelogin_reply(cgi, &reply_plain, &ctx, &envelope.cookie, mock)
+        }
+        // authenticated, mode 5
+        _ => {
+            ensure!(
+                path.starts_with("/cgi-bin/micromsg-bin/"),
+                "unexpected path {path}"
+            );
+            let session = mock
+                .state
+                .lock()
+                .unwrap()
+                .session_key
+                .clone()
+                .context("authenticated request before a login")?;
+            ensure!(envelope.encryption == 5, "expected mode 5");
+            let mut body = cbc_decrypt(&envelope.payload, &session)?;
+            if envelope.compression == 1 {
+                body = inflate(&body)?;
+            }
+            ensure!(
+                body.len() == envelope.pre_encryption_length,
+                "authenticated length mismatch"
+            );
+            let reply_plain = match cgi {
+                138 => sync_reply(mock)?,
+                522 => send_reply(&body, mock)?,
+                other => anyhow::bail!("the mock has no handler for cgi {other}"),
+            };
+            let encrypted = cbc_encrypt(&reply_plain, &session)?;
+            reply_pack(
+                0,
+                cgi,
+                reply_plain.len(),
+                2,
+                5,
+                &envelope.cookie,
+                &encrypted,
+            )
+        }
+    }
+}
+
+/// A prelogin request, opened, plus what the reply needs from it.
+struct PreloginCtx {
+    client_point: Vec<u8>,
+    enc_payload: Vec<u8>,
+    plain: Vec<u8>,
+    derived: Vec<u8>,
+}
+
+fn open_prelogin(request: &[u8], mock: &Arc<Mock>) -> Result<(Vec<u8>, PreloginCtx)> {
+    let envelope = split(request)?;
+    let f = p::decode(&envelope.payload)?;
+    // the request is {1: version, 2: key, 3: enc_random, 4: auth_block, 5: enc_payload}
+    ensure!(p::scalar(&f, 1)? == 1, "unexpected prelogin version");
+    let key = p::decode(p::data(&f, 2)?)?;
+    let client_point = p::data(&key, 2)?.to_vec();
+    let enc_random = p::data(&f, 3)?.to_vec();
+    let auth_block = p::data(&f, 4)?.to_vec();
+    let enc_payload = p::data(&f, 5)?.to_vec();
+
+    let shared = sha256(&p256_shared_x(&mock.longterm, &client_point)?);
+    let prefix = [b"1415".as_slice(), &client_point].concat();
+    let aad = sha256(&prefix);
+    let random32 = envelope_open(&enc_random, &shared[..24], &aad)?;
+    let derived = expand(&hmac(b"security hdkf expand", &random32)?, &aad, 56)?;
+    let payload_aad = sha256(&[prefix, enc_random, auth_block].concat());
+    let plain = envelope_open(&enc_payload, &derived[..24], &payload_aad)?;
+    Ok((
+        plain.clone(),
+        PreloginCtx {
+            client_point,
+            enc_payload,
+            plain,
+            derived,
+        },
+    ))
+}
+
+/// The reply envelope. The server's reply point is the long-term key's, so the
+/// client derives the very secret it used and the signature verifies against the
+/// pin it holds.
+fn build_prelogin_reply(
+    cgi: u16,
+    reply_plain: &[u8],
+    ctx: &PreloginCtx,
+    cookie: &[u8],
+    mock: &Arc<Mock>,
+) -> Result<Vec<u8>> {
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    let server_point = p256_public_point(&mock.longterm)?;
+    let shared = sha256(&p256_shared_x(&mock.longterm, &ctx.client_point)?);
+    let aad = sha256(
+        &[
+            &ctx.derived[24..],
+            &ctx.plain,
+            b"415",
+            &server_point,
+            b"1",
+        ]
+        .concat(),
+    );
+    let ciphertext = envelope_seal(reply_plain, &shared[..24], &aad, random::<12>()?)?;
+    let signing = SigningKey::from(&mock.longterm);
+    let signature: Signature = signing.sign(&sha256(
+        &[ctx.enc_payload.as_slice(), &ciphertext].concat(),
+    ));
+    let message = p::message(&[
+        p::bytes(
+            1,
+            &p::message(&[p::uint(1, 415), p::bytes(2, &server_point)])?,
+        ),
+        p::uint(2, 1),
+        p::bytes(3, &ciphertext),
+        p::bytes(4, signature.to_der().as_bytes()),
+    ])?;
+    reply_pack(0, cgi, reply_plain.len(), 2, 12, cookie, &message)
+}
+
+fn qr_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    use std::io::Cursor as IoCursor;
+    let code = qrcode::QrCode::new(b"http://weixin.qq.com/x/mock")?;
+    let image = code
+        .render::<image::Luma<u8>>()
+        .min_dimensions(200, 200)
+        .build();
+    let mut png = Vec::new();
+    image::DynamicImage::ImageLuma8(image)
+        .write_to(&mut IoCursor::new(&mut png), image::ImageFormat::Png)?;
+    ensure!(png.len() > 33 && png[..8] == *b"\x89PNG\r\n\x1a\n", "bad png");
+    let mut state = mock.state.lock().unwrap();
+    if state.identifier.is_empty() {
+        state.identifier = random::<16>()?.to_vec();
+        state.notify_key = random::<16>()?.to_vec();
+    }
+    let identifier = state.identifier.clone();
+    let notify_key = state.notify_key.clone();
+    p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::bytes(2, &p::buffer(&png)),
+        p::bytes(3, &identifier),
+        p::uint(4, 0),
+        p::bytes(5, &p::buffer(&notify_key)),
+    ])
+}
+
+fn poll_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let (status, notify_key, call) = {
+        let mut state = mock.state.lock().unwrap();
+        state.poll_calls += 1;
+        let call = state.poll_calls;
+        // first poll stays pending, the second is approved
+        let status = if call < 2 { 0u64 } else { 2 };
+        (status, state.notify_key.clone(), call)
+    };
+    let mut notify = vec![p::uint(2, status)];
+    if status == 2 {
+        notify.push(p::bytes(3, &[0xAAu8; 40]));
+        notify.push(p::bytes(4, &[0xBBu8; 40]));
+    }
+    let sealed = cbc_encrypt(&p::message(&notify)?, &notify_key)?;
+    let _ = call;
+    p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::bytes(
+            3,
+            &p::message(&[p::bytes(1, &p::buffer(&sealed)), p::uint(2, 0)])?,
+        ),
+    ])
+}
+
+fn auth_reply(manual_auth: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let f = p::decode(manual_auth)?;
+    let rsa = p::decode(p::data(&f, 1)?)?;
+    let ecdh = p::decode(p::data(&rsa, 2)?)?;
+    ensure!(p::scalar(&ecdh, 1)? == 713, "expected P-224");
+    let client_point = p::unbuffer(p::data(&ecdh, 2)?)?;
+
+    let account = Ecdh::generate_for(Curve::P224)?;
+    let secret = account.derive(&client_point)?;
+    let session_key = random::<SESSION_KEY_LEN>()?.to_vec();
+    let raw = cbc_encrypt(&session_key, &md5(&secret))?;
+
+    let auth = p::message(&[
+        p::uint(1, u64::from(UIN)),
+        p::bytes(
+            2,
+            &p::message(&[p::int32(1, 713), p::bytes(2, &p::buffer(&account.public()?))])?,
+        ),
+        p::bytes(3, &p::buffer(&raw)),
+        p::uint(19, 4), // bit 0x4: the session key is CBC-wrapped
+    ])?;
+    mock.state.lock().unwrap().session_key = Some(session_key);
+
+    p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::uint(2, 1), // key section present
+        p::bytes(3, &auth),
+        p::bytes(
+            4,
+            &p::message(&[p::bytes(1, OWN_USERNAME.as_bytes())])?,
+        ),
+    ])
+}
+
+fn sync_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let mut state = mock.state.lock().unwrap();
+    state.sync_calls += 1;
+    let first = state.sync_calls == 1;
+    let command_id = if first { 5u64 } else { 51 };
+    let message = if first {
+        p::message(&[
+            p::uint(4, 1), // text
+            p::bytes(2, &p::bytes(1, PEER.as_bytes())),
+            p::bytes(3, &p::bytes(1, OWN_USERNAME.as_bytes())),
+            p::bytes(5, &p::bytes(1, b"hello from the mock")),
+            p::bytes(8, &p::buffer(&[])),
+            p::uint(9, 1_700_000_000),
+            p::uint(12, 4242),
+            p::uint(13, 7),
+        ])?
+    } else {
+        p::message(&[
+            p::uint(4, 51),
+            p::bytes(2, &p::bytes(1, OWN_USERNAME.as_bytes())),
+            p::bytes(3, &p::bytes(1, PEER.as_bytes())),
+            p::bytes(
+                5,
+                &p::bytes(
+                    1,
+                    br#"<msg><op id="5"><username>wxid_mock_peer</username><name>lastMessage</name><arg>{"messageSvrId":"4242","MsgCreateTime":"1700000000"}</arg></op></msg>"#,
+                ),
+            ),
+            p::bytes(8, &p::buffer(&[])),
+            p::uint(9, 1_700_000_100),
+            p::uint(12, 4243),
+        ])?
+    };
+    let cursor = p::message(&[
+        p::uint(1, 1),
+        p::bytes(2, &p::message(&[p::uint(1, 11), p::uint(2, 7)])?),
+    ])?;
+    p::message(&[
+        p::uint(1, 0),
+        p::bytes(
+            2,
+            &p::message(&[
+                p::uint(1, 1),
+                p::bytes(
+                    2,
+                    &p::message(&[p::uint(1, command_id), p::bytes(2, &p::buffer(&message))])?,
+                ),
+            ])?,
+        ),
+        p::uint(3, 0),
+        p::bytes(4, &p::buffer(&cursor)),
+    ])
+}
+
+fn send_reply(request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let f = p::decode(request)?;
+    let item = p::decode(p::data(&f, 2)?)?;
+    let destination = p::decode(p::data(&item, 1)?)?;
+    let destination = String::from_utf8(p::data(&destination, 1)?.to_vec())?;
+    let content = String::from_utf8(p::data(&item, 2)?.to_vec())?;
+    let client_id = p::scalar(&item, 5)?;
+    mock.state.lock().unwrap().sent_text.push(content);
+
+    let echoed = p::message(&[
+        p::int32(1, 0),
+        p::bytes(2, &p::bytes(1, destination.as_bytes())),
+        p::uint(3, 1),
+        p::uint(4, client_id),
+        p::uint(5, 1),
+        p::uint(6, 1),
+        p::uint(7, 1),
+        p::uint(8, 9_000_001),
+    ])?;
+    p::message(&[p::uint(1, 0), p::uint(2, 1), p::bytes(3, &echoed)])
+}
+
+// ---------------------------------------------------------------------------
+// the test
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn offline_session_against_the_mock() -> Result<()> {
+    let mock = Arc::new(Mock::new()?);
+    std::env::set_var("WXPROTO_PIN_OVERRIDE_PEM", mock.longterm_pem.clone());
+
+    let listener = TcpListener::bind(("127.0.0.1", PORT)).await?;
+    let serving = {
+        let mock = mock.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mock = mock.clone();
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if stream.peek(&mut first).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let result = if first[0] == 0x16 {
+                        serve_handshake(&mut stream, &mock).await
+                    } else {
+                        match read_http(&mut stream).await {
+                            Ok(body) => match serve_short_link(&body, &mock).await {
+                                Ok(wire) => write_http_ok(&mut stream, &wire).await,
+                                Err(e) => Err(e),
+                            },
+                            Err(e) => Err(e),
+                        }
+                    };
+                    if let Err(e) = result {
+                        eprintln!("mock: {e:#}");
+                    }
+                });
+            }
+        })
+    };
+
+    let client = Client::new(std::time::Duration::from_secs(10));
+    client.set_hosts("127.0.0.1", "127.0.0.1")?;
+
+    // 1. QR challenge
+    let mut attempt = client.start_qr_login("mock").await?;
+    assert!(!attempt.qr_png.is_empty(), "no QR image");
+    assert!(attempt.qr_png.starts_with(&[0x89, b'P', b'N', b'G']));
+    assert_eq!(attempt.status(), wxproto::LoginStatus::Pending);
+    assert!(!attempt.identifier.is_empty());
+
+    // 2. pending, then the phone approves
+    assert_eq!(
+        client.poll_login(&mut attempt).await?,
+        wxproto::LoginStatus::Pending
+    );
+    assert_eq!(
+        client.poll_login(&mut attempt).await?,
+        wxproto::LoginStatus::Approved
+    );
+
+    // 3. credential exchange, including the P-224 session-key unwrap
+    let account = client.complete_login(&mut attempt).await?;
+    assert_eq!(account.uin, UIN);
+    assert_eq!(account.own_username, OWN_USERNAME);
+    assert_eq!(account.session_key.len(), SESSION_KEY_LEN);
+    assert!(account.request_key.is_empty() && account.response_key.is_empty());
+
+    // 4. sync carries one message, and the second page carries a read control
+    let batch = client.sync(&[]).await?;
+    assert_eq!(batch.commands.len(), 1);
+    assert!(!batch.cursor.is_empty());
+    let message = wxproto::wire::decode_add_message(&batch.commands[0].payload, OWN_USERNAME)?;
+    assert_eq!(message.peer, PEER);
+    assert_eq!(message.content_text.as_deref(), Some("hello from the mock"));
+    assert!(!message.outgoing);
+    assert_eq!(message.server_message_id.as_deref(), Some("4242"));
+
+    let batch = client.sync(&batch.cursor).await?;
+    assert_eq!(batch.commands[0].id, 51);
+    let control = wxproto::wire::parse_read_control(
+        &wxproto::wire::decode_add_message(&batch.commands[0].payload, OWN_USERNAME)?.content,
+    )
+    .expect("read control");
+    assert_eq!(control.op, 5);
+    assert_eq!(control.peer, PEER);
+
+    // 5. send a text and get an accepted receipt
+    let receipt = client.send_text(PEER, "hi from the client").await?;
+    assert!(receipt.accepted, "send rejected: {receipt:?}");
+    assert!(receipt.destination_matches && receipt.client_id_matches);
+    assert_eq!(receipt.server_message_id.as_deref(), Some("9000001"));
+    assert_eq!(
+        mock.state.lock().unwrap().sent_text,
+        vec!["hi from the client".to_string()]
+    );
+
+    serving.abort();
+    Ok(())
+}
