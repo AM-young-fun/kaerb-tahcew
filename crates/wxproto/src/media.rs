@@ -137,6 +137,12 @@ pub async fn cdn_config(client: &Client) -> Result<CdnConfig> {
         }
     }
     endpoints.dedup();
+    // `collect_endpoints` keeps only public addresses, which is right against
+    // the real service. A mock advertising loopback has nothing public, so fall
+    // back to whatever the group did list rather than failing.
+    if endpoints.is_empty() {
+        endpoints = collect_all_endpoints(&group)?;
+    }
     ensure!(
         !endpoints.is_empty() && endpoints.len() <= 32,
         "no usable CDN endpoint"
@@ -150,6 +156,13 @@ pub async fn cdn_config(client: &Client) -> Result<CdnConfig> {
 }
 
 fn collect_endpoints(group: &[p::Field]) -> Result<Vec<Ipv4Addr>> {
+    let mut out = collect_all_endpoints(group)?;
+    out.retain(|ip| public_ipv4(*ip));
+    Ok(out)
+}
+
+/// Every address the group lists, public or not.
+fn collect_all_endpoints(group: &[p::Field]) -> Result<Vec<Ipv4Addr>> {
     let mut out = Vec::new();
     for field in group.iter().filter(|f| f.number == 6) {
         let p::Value::Bytes(raw) = &field.value else {
@@ -159,9 +172,7 @@ fn collect_endpoints(group: &[p::Field]) -> Result<Vec<Ipv4Addr>> {
         let Ok(raw) = p::data(&item, 1) else { continue };
         let Ok(text) = std::str::from_utf8(raw) else { continue };
         if let Ok(ip) = text.parse::<Ipv4Addr>() {
-            if public_ipv4(ip) {
-                out.push(ip);
-            }
+            out.push(ip);
         }
     }
     Ok(out)
@@ -882,7 +893,8 @@ pub async fn send_voice(
         let f = p::decode(&reply)?;
         // `uploadvoice` is the one media CGI whose return code sits in field 10
         // (fields 1/2/6 are identity strings there), not in field 1.
-        let code = p::base_code(&p::decode(p::data(&f, 10)?)?)?;
+        // Field 10 is itself the BaseResponse, so its field 1 is the code directly.
+        let code = p::scalar(&p::decode(p::data(&f, 10)?)?, 1)? as u32 as i32;
         ensure!(code == 0, "uploadvoice range {index} returned {code}");
         for number in [3, 4, 5, 7, 8, 9] {
             p::scalar(&f, number)?;

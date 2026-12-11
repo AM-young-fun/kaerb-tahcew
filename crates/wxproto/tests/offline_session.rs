@@ -28,6 +28,8 @@ use wxproto::mmtls::{
 use wxproto::protobuf as p;
 
 const PORT: u16 = 80;
+/// The CDN carrier the client uses.
+const CDN_PORT: u16 = 443;
 const OWN_USERNAME: &str = "wxid_mock_self";
 const PEER: &str = "wxid_mock_peer";
 const UIN: u32 = 0x1234_5678;
@@ -52,6 +54,7 @@ struct State {
     notify_key: Vec<u8>,
     poll_calls: usize,
     sync_calls: usize,
+    cdn_auth_key: Vec<u8>,
     /// What the mock saw the client send, for the test to assert on.
     sent_text: Vec<String>,
 }
@@ -71,7 +74,7 @@ impl Mock {
         Ok(Self {
             longterm,
             longterm_pem,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State { cdn_auth_key: vec![0x5au8; 16], ..Default::default() }),
         })
     }
 }
@@ -402,6 +405,50 @@ async fn serve_short_link(body: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
     Ok(wire)
 }
 
+/// The CDN carrier: plaintext HTTP on 443 with a sorted key/value body.
+/// Replies `retcode = 0` plus a stable `fileid`, echoing the range back.
+async fn serve_cdn(stream: &mut TcpStream) -> Result<()> {
+    let body = read_http(stream).await?;
+    let mut fields = std::collections::BTreeMap::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let read_one = |offset: &mut usize| -> Result<Vec<u8>> {
+            ensure!(body.len() - *offset >= 4, "truncated cdn field");
+            let n = u32::from_be_bytes(body[*offset..*offset + 4].try_into()?) as usize;
+            *offset += 4;
+            ensure!(body.len() - *offset >= n, "truncated cdn value");
+            let value = body[*offset..*offset + n].to_vec();
+            *offset += n;
+            Ok(value)
+        };
+        let key = String::from_utf8(read_one(&mut offset)?)?;
+        let value = read_one(&mut offset)?;
+        fields.insert(key, value);
+    }
+    ensure!(!fields.is_empty(), "empty cdn body");
+
+    let mut reply = std::collections::BTreeMap::new();
+    reply.insert("retcode".to_string(), b"0".to_vec());
+    reply.insert(
+        "seq".to_string(),
+        fields.get("seq").cloned().unwrap_or_else(|| b"1".to_vec()),
+    );
+    for key in ["rangestart", "rangeend"] {
+        if let Some(v) = fields.get(key) {
+            reply.insert(key.to_string(), v.clone());
+        }
+    }
+    reply.insert("fileid".to_string(), b"@mock-cdn-file".to_vec());
+    let mut out = Vec::new();
+    for (k, v) in &reply {
+        out.extend((k.len() as u32).to_be_bytes());
+        out.extend(k.as_bytes());
+        out.extend((v.len() as u32).to_be_bytes());
+        out.extend(v);
+    }
+    write_http_ok(stream, &out).await
+}
+
 // ---------------------------------------------------------------------------
 // request dispatch
 // ---------------------------------------------------------------------------
@@ -409,6 +456,7 @@ async fn serve_short_link(body: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
 fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
     let envelope = split(request)?;
     let cgi = u16::try_from(envelope.cgi)?;
+    eprintln!("mock: answering cgi {cgi} path {path}");
     match cgi {
         // prelogin envelope, mode 12
         502 | 503 | 252 => {
@@ -434,17 +482,24 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 .clone()
                 .context("authenticated request before a login")?;
             ensure!(envelope.encryption == 5, "expected mode 5");
-            let mut body = cbc_decrypt(&envelope.payload, &session)?;
-            if envelope.compression == 1 {
-                body = inflate(&body)?;
-            }
+            let decrypted = cbc_decrypt(&envelope.payload, &session)?;
+            // the length is of the pre-compression body, so check before inflating
             ensure!(
-                body.len() == envelope.pre_encryption_length,
+                decrypted.len() == envelope.pre_encryption_length,
                 "authenticated length mismatch"
             );
+            let body = if envelope.compression == 1 {
+                inflate(&decrypted)?
+            } else {
+                decrypted
+            };
             let reply_plain = match cgi {
                 138 => sync_reply(mock)?,
                 522 => send_reply(&body, mock)?,
+                379 => cdn_reply(mock)?,
+                110 => media_ack(&body, 10)?,
+                149 => media_ack(&body, 6)?,
+                127 => voice_ack(&body)?,
                 other => anyhow::bail!("the mock has no handler for cgi {other}"),
             };
             let encrypted = cbc_encrypt(&reply_plain, &session)?;
@@ -700,6 +755,75 @@ fn send_reply(request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
     p::message(&[p::uint(1, 0), p::uint(2, 1), p::bytes(3, &echoed)])
 }
 
+/// The reply for `uploadmsgimg` / `uploadvideo`: echo the identity fields and
+/// hand back a server message id at the documented slot.
+fn media_ack(request: &[u8], id_field: u32) -> Result<Vec<u8>> {
+    let f = p::decode(request)?;
+    let mut fields = vec![p::bytes(1, &p::message(&[p::uint(1, 0)])?)];
+    if id_field == 10 {
+        // image: fields 3/4/5 echo client id, sender and destination, each as an
+        // `SKString` ({1: bytes}), which is also how the client sends them.
+        // the request carries client id, sender and destination at 2/3/4 while
+        // the reply's fields are one further along: 3/4/5
+        let client_id = p::decode(p::data(&f, 2)?)?;
+        let sender = p::decode(p::data(&f, 3)?)?;
+        let destination = p::decode(p::data(&f, 4)?)?;
+        fields.push(p::bytes(3, &p::message(&[p::bytes(1, p::data(&client_id, 1)?)])?));
+        fields.push(p::bytes(
+            4,
+            &p::message(&[p::bytes(1, p::data(&sender, 1)?)])?,
+        ));
+        fields.push(p::bytes(
+            5,
+            &p::message(&[p::bytes(1, p::data(&destination, 1)?)])?,
+        ));
+        fields.push(p::uint(10, 77_000_001));
+    } else {
+        // video: the same shift, and 6 is the message id
+        for (reply_number, request_number) in [(3u32, 2u32), (4, 3), (5, 4)] {
+            fields.push(p::bytes(reply_number, p::data(&f, request_number)?));
+        }
+        fields.push(p::uint(6, 77_000_002));
+    }
+    p::message(&fields)
+}
+
+/// The reply for one `uploadvoice` range. Its return code lives in field 10, and
+/// the final range carries the message id in field 12.
+fn voice_ack(request: &[u8]) -> Result<Vec<u8>> {
+    let f = p::decode(request)?;
+    let final_range = p::scalar(&f, 9)? != 0;
+    let mut fields = vec![
+        p::bytes(1, p::data(&f, 1)?),
+        p::bytes(2, p::data(&f, 2)?),
+        p::uint(3, p::scalar(&f, 3)?),
+        p::uint(4, p::scalar(&f, 4)?),
+        p::uint(5, 0),
+        p::uint(7, p::scalar(&f, 7)?),
+        p::uint(8, 0),
+        p::uint(9, u64::from(!final_range)),
+        p::bytes(10, &p::message(&[p::uint(1, 0)])?),
+    ];
+    if final_range {
+        fields.push(p::uint(12, 77_000_003));
+    }
+    p::message(&fields)
+}
+
+/// `getcdndns`: one chat group whose only endpoint is this machine.
+fn cdn_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let auth_key = mock.state.lock().unwrap().cdn_auth_key.clone();
+    let endpoint = p::message(&[p::bytes(1, b"127.0.0.1")])?;
+    let group = p::message(&[
+        p::uint(1, 1),
+        p::uint(2, u64::from(UIN)),
+        p::bytes(6, &endpoint),
+        p::bytes(8, &p::buffer(&auth_key)),
+    ])?;
+    p::message(&[p::bytes(1, &p::message(&[p::uint(1, 0)])?), p::bytes(2, &group)])
+}
+
+
 // ---------------------------------------------------------------------------
 // the test
 // ---------------------------------------------------------------------------
@@ -710,6 +834,7 @@ async fn offline_session_against_the_mock() -> Result<()> {
     std::env::set_var("WXPROTO_PIN_OVERRIDE_PEM", mock.longterm_pem.clone());
 
     let listener = TcpListener::bind(("127.0.0.1", PORT)).await?;
+    let cdn_listener = TcpListener::bind(("127.0.0.1", CDN_PORT)).await?;
     let serving = {
         let mock = mock.clone();
         tokio::spawn(async move {
@@ -741,6 +866,18 @@ async fn offline_session_against_the_mock() -> Result<()> {
             }
         })
     };
+    let serving_cdn = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = cdn_listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                if let Err(e) = serve_cdn(&mut stream).await {
+                    eprintln!("mock cdn: {e:#}");
+                }
+            });
+        }
+    });
 
     let client = Client::new(std::time::Duration::from_secs(10));
     client.set_hosts("127.0.0.1", "127.0.0.1")?;
@@ -798,6 +935,38 @@ async fn offline_session_against_the_mock() -> Result<()> {
         vec!["hi from the client".to_string()]
     );
 
+    // 6. the media path: CDN credentials, a probe that sends nothing, then the
+    //    three media submits.
+    let image_path = std::env::temp_dir().join("wxproto-mock-selftest.png");
+    image::DynamicImage::new_rgb8(320, 240).save_with_format(&image_path, image::ImageFormat::Png)?;
+    let report = wxproto::media::probe_image(&client, PEER, &image_path).await?;
+    assert_eq!(report["endpoints"][0], "127.0.0.1");
+    assert_eq!(report["file_id"], "@mock-cdn-file");
+
+    let outcome = wxproto::media::send_image(&client, PEER, &image_path).await?;
+    assert!(outcome.accepted);
+    assert_eq!(outcome.message_type, 3);
+    assert_eq!(outcome.server_message_id.as_deref(), Some("77000001"));
+
+    let video_path = std::env::temp_dir().join("wxproto-mock-selftest.mp4");
+    std::fs::write(&video_path, vec![0u8; 40_000])?;
+    let outcome = wxproto::media::send_video(&client, PEER, &video_path, 3).await?;
+    assert!(outcome.accepted);
+    assert_eq!(outcome.message_type, 43);
+    assert_eq!(outcome.server_message_id.as_deref(), Some("77000002"));
+
+    let pcm: Vec<i16> = (0..16_000)
+        .map(|i| ((i as f64 * 0.05).sin() * 8_000.0) as i16)
+        .collect();
+    let silk = wxproto::silk::encode_pcm(&pcm)?;
+    let voice_path = std::env::temp_dir().join("wxproto-mock-selftest.silk");
+    std::fs::write(&voice_path, &silk)?;
+    let outcome = wxproto::media::send_voice(&client, PEER, &voice_path, 1_000).await?;
+    assert!(outcome.accepted);
+    assert_eq!(outcome.message_type, 34);
+    assert_eq!(outcome.server_message_id.as_deref(), Some("77000003"));
+
     serving.abort();
+    serving_cdn.abort();
     Ok(())
 }
