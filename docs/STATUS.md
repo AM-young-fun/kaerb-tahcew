@@ -192,6 +192,21 @@ empty.
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
 
+## The group text went through
+
+At the user's instruction, one text was sent to the group and nothing else:
+
+```
+POST /api/send/text  {"to":"<room>@chatroom","text":"[wxapi] 接口连通性测试，请忽略"}
+-> accepted true, code 0, client_id_matches true, destination_matches true,
+   server_message_id 6891668386556242931
+```
+
+That closes the last capability the brief listed: text, image, video and voice to a
+person, and text to a group, all confirmed by the server on the live account. Group
+*media* (image/video/voice to a room) is implemented and rehearsed against the mock but
+has not been sent to a live room - one message at a time, as the user asked.
+
 ## Groups on the live account
 
 `GET /api/groups` answered `[]` while a group chat sat in the chat list. The reason is
