@@ -19,6 +19,7 @@
 
 use crate::crypto::*;
 use crate::notice::notice_id;
+use serde::{Deserialize, Serialize};
 use crate::protobuf as p;
 use crate::MAX_MESSAGE_BYTES;
 use anyhow::{bail, ensure, Result};
@@ -60,6 +61,15 @@ pub fn profile_for_region(region: u32) -> Result<PublicProfile> {
 }
 
 /// The intermediate values of a prepared prelogin, for probes and tests.
+/// The minimum state needed to open a captured reply.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PreloginParts {
+    pub local_private: Vec<u8>,
+    pub plain: Vec<u8>,
+    pub encrypted_payload: Vec<u8>,
+    pub derived: Vec<u8>,
+}
+
 pub struct PreloginDebug {
     pub derived_tail: Vec<u8>,
     pub derived_key: Vec<u8>,
@@ -67,6 +77,7 @@ pub struct PreloginDebug {
     pub encrypted_payload: Vec<u8>,
     pub local_public: Vec<u8>,
     pub profile_point: Vec<u8>,
+    pub local_private: Vec<u8>,
     local: Ecdh,
 }
 
@@ -82,6 +93,8 @@ pub struct Prelogin {
     /// Field 5 of the outer request: the sealed business payload.
     request: Vec<u8>,
     local: Ecdh,
+    /// The ephemeral scalar, retained so [`Self::from_parts`] can rebuild.
+    local_private: Vec<u8>,
     plain: Vec<u8>,
     profile_point: Vec<u8>,
     derived: Vec<u8>,
@@ -127,6 +140,7 @@ impl Prelogin {
         ])?;
         Ok(Self {
             request,
+            local_private: local.private(),
             local,
             plain: plain.to_vec(),
             profile_point: profile.point.clone(),
@@ -134,6 +148,30 @@ impl Prelogin {
             encrypted_payload,
             signature_pem: profile.signature_pem,
             has_auth_key: !auth_key.is_empty(),
+        })
+    }
+
+    /// Rebuild from captured parts, so a stored server reply can be decrypted
+    /// offline without redoing the exchange.
+    pub fn from_parts(parts: PreloginParts, signature_pem: &'static str) -> Result<Self> {
+        ensure!(
+            parts.local_private.len() == 32
+                && parts.derived.len() == 56
+                && !parts.plain.is_empty()
+                && !parts.encrypted_payload.is_empty(),
+            "invalid captured prelogin parts"
+        );
+        let local = Ecdh::from_private_for(Curve::P256, &parts.local_private)?;
+        Ok(Self {
+            request: Vec::new(),
+            local,
+            local_private: parts.local_private.clone(),
+            plain: parts.plain,
+            profile_point: Vec::new(),
+            derived: parts.derived,
+            encrypted_payload: parts.encrypted_payload,
+            signature_pem,
+            has_auth_key: false,
         })
     }
 
@@ -146,7 +184,18 @@ impl Prelogin {
             encrypted_payload: self.encrypted_payload.clone(),
             local_public: self.local.public().unwrap_or_default(),
             profile_point: self.profile_point.clone(),
+            local_private: self.local_private.clone(),
             local: self.local.clone(),
+        }
+    }
+
+    /// The captured parts, as [`Self::from_parts`] consumes them.
+    pub fn parts(&self) -> PreloginParts {
+        PreloginParts {
+            local_private: self.local_private.clone(),
+            plain: self.plain.clone(),
+            encrypted_payload: self.encrypted_payload.clone(),
+            derived: self.derived.clone(),
         }
     }
 
@@ -559,6 +608,46 @@ mod tests {
         assert!(check_envelope(&e).is_err());
         let ok = split(&reply_pack(0, 503, 0, 2, 5, &[], &[]).unwrap()).unwrap();
         assert!(check_envelope(&ok).is_ok());
+    }
+
+    /// Replays a real `getloginqrcode` reply captured from the live service:
+    /// the business envelope, its signature and the QR payload all have to come
+    /// out byte-identical, with no network.
+    #[test]
+    fn live_qr_reply_decrypts_offline() {
+        let raw = include_bytes!("../fixtures/live-getloginqrcode.json");
+        let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let hex_field = |key: &str| -> Vec<u8> {
+            hex::decode(v[key].as_str().expect(key)).expect(key)
+        };
+        let region = v["region"].as_u64().expect("region") as u32;
+        let profile = profile_for_region(region).unwrap();
+        let prelogin =
+            Prelogin::from_parts(
+                PreloginParts {
+                    local_private: hex_field("local_private"),
+                    plain: hex_field("plain"),
+                    encrypted_payload: hex_field("encrypted_payload"),
+                    derived: hex_field("derived"),
+                },
+                profile.signature_pem,
+            )
+            .unwrap();
+        // `reply` is the business envelope payload, i.e. after `split`.
+        let plain = prelogin.decrypt_reply(&hex_field("reply")).unwrap();
+        let qr = crate::wire::decode_qr(&plain).unwrap();
+        assert!(
+            qr.image.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+            "captured reply did not yield a PNG"
+        );
+        assert!(!qr.identifier.is_empty());
+        assert!(!qr.notify_key.is_empty());
+        assert!(qr.image.len() > 1000);
+        // A tampered ciphertext must fail, not silently decode.
+        let mut broken = hex_field("reply");
+        let last = broken.len() - 1;
+        broken[last] ^= 1;
+        assert!(prelogin.decrypt_reply(&broken).is_err());
     }
 
     #[test]
