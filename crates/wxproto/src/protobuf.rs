@@ -198,8 +198,17 @@ pub fn base_code(fields: &[Field]) -> Result<i32> {
 /// assumed the first, which returned the wrapper bytes glued to the token. The
 /// two are distinguishable by field 1's wire type, so both can be accepted where
 /// a field is known to be a string and the shape is not pinned down.
+/// Read something that may be a string wrapper or may just be bytes.
+///
+/// If it parses as a wrapper, the text is unwrapped; otherwise the input is
+/// returned unchanged. Falling back rather than failing matters because a genuinely
+/// random value - a notify key, say - can start with a byte whose low three bits
+/// are an unsupported wire type, and a live `pushloginurl` reply would then be
+/// rejected for looking like a message it is not.
 pub fn stringish(input: &[u8]) -> Result<Vec<u8>> {
-    let fields = decode(input)?;
+    let Ok(fields) = decode(input) else {
+        return Ok(input.to_vec());
+    };
     match optional(&fields, 1)? {
         Some(Value::Bytes(raw)) => Ok(raw.to_vec()),
         Some(Value::Varint(length)) => {
@@ -210,8 +219,8 @@ pub fn stringish(input: &[u8]) -> Result<Vec<u8>> {
             );
             Ok(raw.to_vec())
         }
-        Some(other) => bail!("string wrapper has an unexpected shape: {other:?}"),
-        None => bail!("empty string wrapper"),
+        // Decoded, but not wrapper-shaped: treat it as plain bytes.
+        Some(_) | None => Ok(input.to_vec()),
     }
 }
 
@@ -256,6 +265,18 @@ mod tests {
         assert_eq!(unbuffer(&b).unwrap(), b"payload");
         let bad = message(&[uint(1, 99), bytes(2, b"payload")]).unwrap();
         assert!(unbuffer(&bad).is_err());
+    }
+
+    #[test]
+    fn stringish_falls_back_to_raw_bytes() {
+        // a wrapper still unwraps
+        let wrapped = message(&[bytes(1, b"inside")]).unwrap();
+        assert_eq!(stringish(&wrapped).unwrap(), b"inside");
+        // random-looking bytes are returned as they are, even when the first byte
+        // looks like a group tag
+        for raw in [vec![0x33u8; 16], vec![0x0b], vec![0xff, 0x01, 0x02]] {
+            assert_eq!(stringish(&raw).unwrap(), raw, "{raw:?}");
+        }
     }
 
     #[test]

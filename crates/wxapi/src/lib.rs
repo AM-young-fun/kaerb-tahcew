@@ -1462,6 +1462,14 @@ fn enable_utf8_console() {
 #[tokio::main]
 pub async fn main() -> Result<()> {
     enable_utf8_console();
+    // Rust block-buffers stdout when it is not a terminal, so a redirected log
+    // lags behind by whole buffers - which makes a scripted run read stale lines.
+    // A cheap flusher keeps it live.
+    std::thread::spawn(|| loop {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
     let cli = parse_cli();
     if let Some(kind) = cli.device_type.clone() {
         wxproto::client::set_default_device_type(&kind)?;

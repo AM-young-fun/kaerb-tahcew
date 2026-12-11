@@ -181,6 +181,20 @@ $wxapi3 = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
 Start-Sleep -Seconds 18
 $third = Get-Content (Join-Path $dir "third.out") -Raw
 $thirdErr = Get-Content (Join-Path $dir "third.err") -Raw
+# Fourth start, key corrupted again: the mock's one renewal refusal is spent, so
+# this one renews for real.
+$json = Get-Content $account -Raw | ConvertFrom-Json
+$json.session_key[0] = ($json.session_key[0] + 1) % 256
+[System.IO.File]::WriteAllText($account, ($json | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+$wxapi4 = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
+    -ArgumentList "--state-dir", (Join-Path $dir "state"), "--port", "8770", `
+                  "--long-host", "127.0.0.1", "--short-host", "127.0.0.1" `
+    -WorkingDirectory $root -PassThru -NoNewWindow `
+    -RedirectStandardOutput (Join-Path $dir "fourth.out") -RedirectStandardError (Join-Path $dir "fourth.err")
+Start-Sleep -Seconds 16
+$fourth = Get-Content (Join-Path $dir "fourth.out") -Raw
+Stop-Process -Id $wxapi4.Id -Force -ErrorAction SilentlyContinue
+
 # A logout has to leave a working login flow behind: the supervisor must clear the
 # state and start a fresh challenge, otherwise the process sits with a stale link
 # and only a restart can log in again.
@@ -216,6 +230,7 @@ $checks = @{
     "the event stream pushed a message" = '"type":"message"'
     "a restart resumed the challenge" = "RESUME OK"
     "a logout left a working login flow" = "LOGOUT OK"
+    "a refused renewal escalated to a push" = "pushed a confirmation"
     "an image sent by url was accepted" = '"accepted":true'
     "a group text was accepted" = '"to":"2222@chatroom"'
     "the group roster came back" = '"member_count"'
@@ -223,7 +238,7 @@ $checks = @{
 }
 Write-Host "`n===== result ====="
 $before = Get-Content (Join-Path $dir "before.out") -Raw
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster`n$before`n$resumeLine`n$logoutLine"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster`n$before`n$resumeLine`n$logoutLine`n$fourth"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

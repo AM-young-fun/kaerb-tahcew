@@ -1673,8 +1673,11 @@ mod tests {
         // an empty SKString is fine, an empty field is not
         let empty = p::message(&[p::bytes(1, b"")]).unwrap();
         assert!(p::stringish(&empty).unwrap().is_empty());
+        // a declared length that disagrees with the payload is still an error
         assert!(p::stringish(&p::message(&[p::uint(1, 4), p::bytes(2, b"abc")]).unwrap()).is_err());
-        assert!(p::stringish(&p::message(&[p::uint(9, 1)]).unwrap()).is_err());
+        // but a message that simply is not wrapper-shaped comes back as raw bytes
+        let not_a_wrapper = p::message(&[p::uint(9, 1)]).unwrap();
+        assert_eq!(p::stringish(&not_a_wrapper).unwrap(), not_a_wrapper);
     }
 
     #[test]

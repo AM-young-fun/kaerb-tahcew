@@ -70,6 +70,9 @@ pub struct State {
     pub sent_videos: usize,
     pub heartbeats: usize,
     pub renewals: usize,
+    /// Renewals to refuse before accepting one, so the escalation to a push
+    /// confirmation gets exercised.
+    pub renew_budget: u32,
     /// How many times the sent text still has to be echoed: the post-send
     /// round-trip sync eats the first one, so the loop needs a second.
     pub echo_budget: u32,
@@ -96,6 +99,7 @@ impl Mock {
             state: Mutex::new(State {
                 cdn_auth_key: vec![0x5au8; 16],
                 echo_budget: 2,
+                renew_budget: 1, // the first renewal is refused: escalates to a push
                 ..Default::default()
             }),
         })
@@ -543,7 +547,7 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
     eprintln!("mock: answering cgi {cgi} path {path}");
     match cgi {
         // prelogin envelope, mode 12
-        502 | 503 | 252 | 22312 | 763 => {
+        502 | 503 | 252 | 22312 | 654 | 763 => {
             let (plain, ctx) = open_prelogin(request, mock)?;
             eprintln!("mock: prelogin cgi {cgi}");
             let reply_plain = match cgi {
@@ -553,8 +557,31 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 // hits. Like a manual auth it arrives on the *prelogin* envelope,
                 // so it belongs here and not with the authenticated CGIs.
                 763 => {
-                    mock.state.lock().unwrap().renewals += 1;
-                    renew_reply(&plain, mock)?
+                    let mut guard = mock.state.lock().unwrap();
+                    guard.renewals += 1;
+                    if guard.renew_budget > 0 {
+                        guard.renew_budget -= 1;
+                        // A refusal, not an error: the client should escalate.
+                        p::message(&[
+                            p::bytes(1, &p::message(&[p::int32(1, -10087)])?),
+                            p::uint(2, 0),
+                        ])?
+                    } else {
+                        drop(guard);
+                        renew_reply(&plain, mock)?
+                    }
+                }
+                // pushloginurl: an identifier plus a notify key, no QR image. The
+                // key has to become the mock's own, or the poll it answers is
+                // sealed under a key the client does not have.
+                654 => {
+                    let key = vec![0x33u8; 16];
+                    mock.state.lock().unwrap().notify_key = key.clone();
+                    p::message(&[
+                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+                        p::bytes(2, &[0x5au8; 20]),
+                        p::bytes(3, &key),
+                    ])?
                 }
                 503 => poll_reply(mock)?,
                 22312 => {
