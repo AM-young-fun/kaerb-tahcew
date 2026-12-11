@@ -180,8 +180,24 @@ Its boundary behaves exactly as documented, checked route by route:
 | `DELETE /v1/sessions/{id}` with the key | 204, and the session then answers 404 |
 | `GET /v1/sessions/nope` | 404 |
 
-Not yet checked: the Dockerfile and compose file build (the engine is installed but
-was not running when this was written).
+### The image: reviewed, not yet built
+
+Docker is installed here but its engine answers 500 on every endpoint and API
+version (`dockerDesktopLinuxEngine` and `docker_engine`), and `wsl` reports it needs
+elevation, so the build itself is unverified. The Dockerfile was read instead, and
+the things that usually break a service image are right in it:
+
+* `ca-certificates` in the runtime stage - without it the process cannot reach
+  WeChat over TLS at all;
+* the runtime binary is the only thing copied from the builder, onto
+  `debian:bookworm-slim`, and the builder caches on the manifests so a code change
+  does not rebuild every dependency;
+* `WXAPI_DB=/data/wxapi.db` matches the declared `/data` volume, so the SQLite file
+  and the temporary media live on the volume rather than in the container;
+* `WXAPI_BIND=0.0.0.0` with the code's own refusal to start without
+  `WXAPI_API_KEY`, so a careless `docker run` fails loudly instead of exposing an
+  account on a public interface;
+* `EXPOSE 8080` matches `WXAPI_PORT`.
 
 ## Rehearsed end to end, without a phone
 
