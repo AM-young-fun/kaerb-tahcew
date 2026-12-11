@@ -45,6 +45,20 @@ pub const PINNED_SERVER_KEYS: &[(u32, &str)] = &[
     ),
 ];
 
+/// The server secret half of the handshake: `sha256` of the ECDH `x`.
+pub fn derive_handshake_secret(shared_x: &[u8]) -> Result<Vec<u8>> {
+    ensure!(shared_x.len() == 32, "invalid P-256 shared secret width");
+    Ok(sha256(shared_x))
+}
+
+/// Environment override for the pinned secret, so an offline mock server can sign
+/// with a key it actually owns: `WXPROTO_PIN_OVERRIDE_PEM`.
+pub fn pinned_key_overridden(version: u32) -> Option<String> {
+    let pem = std::env::var("WXPROTO_PIN_OVERRIDE_PEM").ok()?;
+    let _ = version;
+    (!pem.is_empty()).then_some(pem)
+}
+
 fn pinned_key(version: u32) -> Result<&'static str> {
     PINNED_SERVER_KEYS
         .iter()
@@ -57,42 +71,42 @@ fn pinned_key(version: u32) -> Result<&'static str> {
 // length-prefixed reader helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) struct Cursor<'a> {
+pub struct Cursor<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
 
 impl<'a> Cursor<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         ensure!(n <= self.bytes.len() - self.offset, "truncated structure");
         let b = &self.bytes[self.offset..self.offset + n];
         self.offset += n;
         Ok(b)
     }
-    fn uint(&mut self, n: usize) -> Result<u64> {
+    pub fn uint(&mut self, n: usize) -> Result<u64> {
         ensure!(n <= 8, "integer too wide");
         Ok(self.take(n)?.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b)))
     }
-    fn sized(&mut self, width: usize) -> Result<&'a [u8]> {
+    pub fn sized(&mut self, width: usize) -> Result<&'a [u8]> {
         let n = usize::try_from(self.uint(width)?)?;
         self.take(n)
     }
-    fn end(&self) -> Result<()> {
+    pub fn end(&self) -> Result<()> {
         ensure!(self.offset == self.bytes.len(), "trailing structure bytes");
         Ok(())
     }
 }
 
 /// `u32be` length prefix.
-fn section(b: &[u8]) -> Vec<u8> {
+pub fn section(b: &[u8]) -> Vec<u8> {
     [(b.len() as u32).to_be_bytes().as_slice(), b].concat()
 }
 
 /// `u16be` length prefix.
-fn sized(b: &[u8]) -> Result<Vec<u8>> {
+pub fn sized(b: &[u8]) -> Result<Vec<u8>> {
     ensure!(b.len() <= u16::MAX as usize, "section too large");
     Ok([(b.len() as u16).to_be_bytes().as_slice(), b].concat())
 }
@@ -129,7 +143,7 @@ fn nonce(iv: &[u8], sequence: u64) -> Result<[u8; 12]> {
     Ok(b)
 }
 
-fn seal(kind: u8, plain: &[u8], key: &[u8], iv: &[u8], sequence: u64) -> Result<Vec<u8>> {
+pub fn seal(kind: u8, plain: &[u8], key: &[u8], iv: &[u8], sequence: u64) -> Result<Vec<u8>> {
     ensure!(plain.len() <= MAX_RECORD_PLAINTEXT, "MMTLS plaintext too large");
     let header = frame(kind, &vec![0u8; plain.len() + 16])?[..5].to_vec();
     let aad = [sequence.to_be_bytes().as_slice(), &header].concat();
@@ -137,7 +151,7 @@ fn seal(kind: u8, plain: &[u8], key: &[u8], iv: &[u8], sequence: u64) -> Result<
     Ok([header, cipher, tag.to_vec()].concat())
 }
 
-fn open_record(record: &Record, key: &[u8], iv: &[u8], sequence: u64) -> Result<Vec<u8>> {
+pub fn open_record(record: &Record, key: &[u8], iv: &[u8], sequence: u64) -> Result<Vec<u8>> {
     ensure!(record.body.len() >= 16, "missing authentication tag");
     let n = record.body.len() - 16;
     gcm_open(
@@ -149,14 +163,14 @@ fn open_record(record: &Record, key: &[u8], iv: &[u8], sequence: u64) -> Result<
     )
 }
 
-struct Traffic {
-    client_key: Vec<u8>,
-    server_key: Vec<u8>,
-    client_iv: Vec<u8>,
-    server_iv: Vec<u8>,
+pub struct Traffic {
+    pub client_key: Vec<u8>,
+    pub server_key: Vec<u8>,
+    pub client_iv: Vec<u8>,
+    pub server_iv: Vec<u8>,
 }
 
-fn traffic(secret: &[u8], label: &str, transcript: &[u8]) -> Result<Traffic> {
+pub fn traffic(secret: &[u8], label: &str, transcript: &[u8]) -> Result<Traffic> {
     let b = expand(
         secret,
         &[label.as_bytes(), &sha256(transcript)].concat(),
@@ -476,12 +490,13 @@ impl LongLink {
         )?;
         let signature = signed_payload(&signature_body, 0x0f)?;
         eprintln!("[mmtls] signature record opened, sig={} bytes", signature.len());
-        verify_ecdsa_p256_pem(
-            pinned_key(server.version)?,
-            &sha256(&transcript),
-            &signature,
-        )
-        .context("MMTLS server signature verification")?;
+        // An offline mock server signs with a key it owns; otherwise the pin.
+        let pem = match pinned_key_overridden(server.version) {
+            Some(pem) => pem,
+            None => pinned_key(server.version)?.to_string(),
+        };
+        verify_ecdsa_p256_pem(&pem, &sha256(&transcript), &signature)
+            .context("MMTLS server signature verification")?;
         eprintln!("[mmtls] server signature verified");
         transcript.extend_from_slice(&signature_body);
 
@@ -845,6 +860,11 @@ fn valid_short_route(path: &str) -> bool {
 }
 
 pub fn validate_host(name: &str) -> bool {
+    // An IPv4 literal is accepted too, so a test can aim the client at a mock
+    // server on localhost without touching DNS.
+    if name.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
     !name.is_empty()
         && name.len() <= 253
         && name.is_ascii()

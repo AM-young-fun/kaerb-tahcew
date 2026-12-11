@@ -69,8 +69,30 @@ pub fn profile_for_region_or_default(region: u32) -> (PublicProfile, bool) {
     }
 }
 
+/// When `WXPROTO_PIN_OVERRIDE_PEM` is set, both the MMTLS pin and this business
+/// key are replaced by that one key, so an offline mock server can own the whole
+/// handshake. Live behaviour is unchanged when the variable is unset.
+fn override_profile() -> Option<Result<PublicProfile>> {
+    let pem = std::env::var("WXPROTO_PIN_OVERRIDE_PEM").ok()?;
+    if pem.is_empty() {
+        return None;
+    }
+    Some((|| {
+        use p256::pkcs8::DecodePublicKey;
+        let key = p256::ecdsa::VerifyingKey::from_public_key_pem(&pem)?;
+        Ok(PublicProfile {
+            version: 10014,
+            point: key.to_encoded_point(false).as_bytes().to_vec(),
+            signature_pem: Box::leak(pem.into_boxed_str()),
+        })
+    })())
+}
+
 /// Resolve the pinned profile for a reported certificate region.
 pub fn profile_for_region(region: u32) -> Result<PublicProfile> {
+    if let Some(profile) = override_profile() {
+        return profile;
+    }
     let (_, version, point, pem) = BUSINESS_PINS
         .iter()
         .find(|(r, _, _, _)| *r == region)
