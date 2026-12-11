@@ -1,0 +1,603 @@
+//! The login state machine and the account operations built on it.
+//!
+//! Layout of one operation:
+//!
+//! ```text
+//! Client::rpc(cgi, path, body)
+//!   -> short_session()      handshake to long.weixin.qq.com:80, take the ticket
+//!                           (cached ~50 min so most calls skip the handshake)
+//!   -> AuthenticatedPacket  mm header + AES-CBC/GCM body
+//!   -> short_exchange()     POST http://short.weixin.qq.com/mmtls/<rand>
+//!   -> decode_reply()       verify policy, decrypt, inflate
+//! ```
+//!
+//! Login is the only flow that uses the *prelogin* envelope (mode 12), which
+//! carries its own ECDH exchange and needs no session keys.
+
+use crate::business::{
+    account_keys, check_envelope, prelogin_packet, profile_for_region, split, AuthenticatedPacket,
+    Prelogin,
+};
+use crate::crypto::{random, Curve, Ecdh};
+use crate::mmtls::{self, LongLink, ShortSession};
+use crate::protobuf as p;
+use crate::wire::{self, AddMessage, Contact, InitContactPage, SyncBatch};
+pub use crate::wire::SendReceipt;
+use crate::{DEFAULT_LONG_HOST, DEFAULT_SHORT_HOST};
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The native client version word of WeChat 4.1.13.26 (`-227271398` as i32).
+pub const CLIENT_VERSION: i32 = -227271398;
+/// The profile the client advertises: a Linux desktop build.
+pub const DEVICE_TYPE: &str = "UnifiedPCLinux x86_64";
+
+const SHORT_LINK_REUSE: Duration = Duration::from_secs(50 * 60);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub device_id: Vec<u8>,
+    pub device_type: String,
+    pub client_version: i32,
+}
+
+impl DeviceProfile {
+    pub fn generate() -> Result<Self> {
+        // The native client derives its device id from 16 random bytes, hex
+        // encoded and truncated to 16 characters with an `l` prefix.
+        let bytes = random::<16>()?;
+        let id = format!("l{}", hex::encode(bytes)).into_bytes()[..16].to_vec();
+        let profile = Self {
+            device_id: id,
+            device_type: DEVICE_TYPE.to_string(),
+            client_version: CLIENT_VERSION,
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.device_id.len() == 16
+                && !self.device_type.is_empty()
+                && self.device_type.len() <= 1024
+                && !self.device_type.contains('\0')
+                && self.client_version == CLIENT_VERSION,
+            "invalid native device profile"
+        );
+        Ok(())
+    }
+}
+
+/// Accepted credentials. Secrets; persist them only where you trust the disk.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AccountState {
+    pub device: DeviceProfile,
+    pub uin: u32,
+    pub own_username: String,
+    pub cookie: Vec<u8>,
+    pub session_key: Vec<u8>,
+    /// Empty until a session renewal upgrades the account to main keys.
+    pub request_key: Vec<u8>,
+    pub response_key: Vec<u8>,
+    pub key_info: Vec<u8>,
+    pub long_host: String,
+    pub short_host: String,
+}
+
+impl AccountState {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.uin != 0 && !self.own_username.is_empty() && self.own_username.len() <= 256,
+            "invalid native account identity"
+        );
+        self.device.validate()?;
+        ensure!(
+            mmtls::validate_host(&self.long_host) && mmtls::validate_host(&self.short_host),
+            "unsupported native host"
+        );
+        ensure!(
+            self.cookie.len() <= 15
+                && self.session_key.len() == 16
+                && ((self.request_key.is_empty() && self.response_key.is_empty())
+                    || (self.request_key.len() == 24 && self.response_key.len() == 24)),
+            "invalid native account keys"
+        );
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for AccountState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountState")
+            .field("uin", &self.uin)
+            .field("own_username", &self.own_username)
+            .field("session_keys", &"[redacted]")
+            .finish()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_state() -> AccountState {
+    AccountState {
+        device: DeviceProfile::generate().unwrap(),
+        uin: 1,
+        own_username: "me".into(),
+        cookie: vec![],
+        session_key: vec![0u8; 16],
+        request_key: vec![],
+        response_key: vec![],
+        key_info: vec![],
+        long_host: DEFAULT_LONG_HOST.into(),
+        short_host: DEFAULT_SHORT_HOST.into(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginStatus {
+    Pending,
+    Scanned,
+    Approved,
+    Rejected,
+    Expired,
+}
+
+/// One live QR challenge.
+pub struct LoginAttempt {
+    pub device: DeviceProfile,
+    pub computer_name: String,
+    pub qr_png: Vec<u8>,
+    pub identifier: Vec<u8>,
+    notify_key: Vec<u8>,
+    cookie: Vec<u8>,
+    status: LoginStatus,
+    credential3: Option<Vec<u8>>,
+    credential4: Option<Vec<u8>>,
+}
+
+impl LoginAttempt {
+    pub fn status(&self) -> LoginStatus {
+        self.status
+    }
+
+    /// The link the QR encodes, for terminals that cannot render an image.
+    pub fn login_link(&self) -> String {
+        use base64::Engine;
+        format!(
+            "https://login.weixin.qq.com/l/{}",
+            base64::engine::general_purpose::STANDARD.encode(&self.identifier)
+        )
+    }
+}
+
+struct CachedTicket {
+    host: String,
+    session: ShortSession,
+    issued: Instant,
+}
+
+struct Inner {
+    long_host: String,
+    short_host: String,
+    timeout: Duration,
+    ticket: Mutex<Option<CachedTicket>>,
+    account: Mutex<Option<AccountState>>,
+    /// Certificate region learned from the last handshake: picks the pin.
+    region: Mutex<u32>,
+    /// Serializes handshakes so parallel callers do not stampede the server.
+    handshake: tokio::sync::Mutex<()>,
+}
+
+/// Cheap-to-clone handle over one account.
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+impl Client {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                long_host: DEFAULT_LONG_HOST.into(),
+                short_host: DEFAULT_SHORT_HOST.into(),
+                timeout,
+                ticket: Mutex::new(None),
+                account: Mutex::new(None),
+                region: Mutex::new(1),
+                handshake: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    pub fn with_account(state: AccountState, timeout: Duration) -> Result<Self> {
+        state.validate()?;
+        let client = Self::new(timeout);
+        *client.inner.account.lock().unwrap() = Some(state);
+        Ok(client)
+    }
+
+    pub fn account(&self) -> Option<AccountState> {
+        self.inner.account.lock().unwrap().clone()
+    }
+
+    pub fn require_account(&self) -> Result<AccountState> {
+        self.account()
+            .ok_or_else(|| anyhow::anyhow!("not logged in"))
+    }
+
+    fn set_cookie(&self, cookie: Vec<u8>) {
+        if let Some(state) = self.inner.account.lock().unwrap().as_mut() {
+            state.cookie = cookie;
+        }
+    }
+
+    /// Handshake (or reuse a ticket) and return a short-link session.
+    async fn short_session(&self) -> Result<ShortSession> {
+        let host = self.inner.long_host.clone();
+        if let Some(short) = self.cached_ticket(&host) {
+            return Ok(short);
+        }
+        let _guard = self.inner.handshake.lock().await;
+        if let Some(short) = self.cached_ticket(&host) {
+            return Ok(short);
+        }
+        let session = LongLink::connect(&host, self.inner.timeout).await?;
+        let short = session.short.clone();
+        *self.inner.region.lock().unwrap() = session.certificate_region;
+        drop(session);
+        *self.inner.ticket.lock().unwrap() = Some(CachedTicket {
+            host,
+            session: short.clone(),
+            issued: Instant::now(),
+        });
+        Ok(short)
+    }
+
+    fn cached_ticket(&self, host: &str) -> Option<ShortSession> {
+        let ticket = self.inner.ticket.lock().unwrap();
+        let cached = ticket.as_ref()?;
+        (cached.host == host && cached.issued.elapsed() < SHORT_LINK_REUSE)
+            .then(|| cached.session.clone())
+    }
+
+    fn invalidate_ticket(&self) {
+        *self.inner.ticket.lock().unwrap() = None;
+    }
+
+    /// One unauthenticated request over the business prelogin envelope.
+    async fn prelogin(
+        &self,
+        cgi: u16,
+        path: &str,
+        plain: &[u8],
+        cookie: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let short = self.short_session().await?;
+        let region = *self.inner.region.lock().unwrap();
+        let profile = profile_for_region(region)?;
+        let prepared = Prelogin::prepare(plain, &profile, &[])?;
+        let packet = prelogin_packet(&prepared, cgi, profile.version, cookie)?;
+        let reply = mmtls::short_exchange(
+            &short,
+            &self.inner.short_host,
+            path,
+            &packet,
+            self.inner.timeout,
+        )
+        .await?;
+        let envelope = split(&reply)?;
+        check_envelope(&envelope)?;
+        ensure!(
+            envelope.cgi == u64::from(cgi) && envelope.encryption == 12,
+            "unexpected prelogin response policy"
+        );
+        let cookie = envelope.cookie.clone();
+        Ok((prepared.decrypt_reply(&envelope.payload)?, cookie))
+    }
+
+    /// One authenticated request.
+    pub async fn rpc(&self, cgi: u16, path: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let state = self.require_account()?;
+        let short = self.short_session().await?;
+        let packet = AuthenticatedPacket::prepare(&state, cgi, body)?;
+        let reply = match mmtls::short_exchange(
+            &short,
+            &state.short_host,
+            path,
+            &packet.packet,
+            self.inner.timeout,
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.invalidate_ticket();
+                return Err(error);
+            }
+        };
+        let (plain, cookie) = packet.decode_reply(&reply)?;
+        if !cookie.is_empty() {
+            self.set_cookie(cookie);
+        }
+        Ok(plain)
+    }
+
+    // ----------------------------------------------------------------- login
+
+    /// Ask for a QR challenge; the PNG bytes are what the user scans.
+    pub async fn start_qr_login(&self, computer_name: &str) -> Result<LoginAttempt> {
+        let device = match self.account() {
+            Some(state) => state.device.clone(),
+            None => DeviceProfile::generate()?,
+        };
+        let request = wire::qr_request(&device, computer_name)?;
+        let (reply, cookie) = self
+            .prelogin(502, "/cgi-bin/micromsg-bin/getloginqrcode", &request, &[])
+            .await?;
+        let qr = wire::decode_qr(&reply)?;
+        Ok(LoginAttempt {
+            device,
+            computer_name: computer_name.to_string(),
+            qr_png: qr.image,
+            identifier: qr.identifier,
+            notify_key: qr.notify_key,
+            cookie,
+            status: LoginStatus::Pending,
+            credential3: None,
+            credential4: None,
+        })
+    }
+
+    /// Poll one challenge. Cheap and safe to repeat every couple of seconds.
+    pub async fn poll_login(&self, attempt: &mut LoginAttempt) -> Result<LoginStatus> {
+        ensure!(
+            !matches!(attempt.status, LoginStatus::Rejected | LoginStatus::Expired),
+            "login attempt is terminal"
+        );
+        let ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?;
+        let request = wire::poll_request(&attempt.device, &attempt.identifier, ms)?;
+        let (reply, cookie) = self
+            .prelogin(
+                503,
+                "/cgi-bin/micromsg-bin/checkloginqrcode",
+                &request,
+                &attempt.cookie,
+            )
+            .await?;
+        if !cookie.is_empty() {
+            attempt.cookie = cookie;
+        }
+        let response = wire::decode_poll(&reply, &attempt.notify_key)?;
+        if let Some(status) = response.status {
+            attempt.status = match status {
+                0 if attempt.status == LoginStatus::Scanned => LoginStatus::Scanned,
+                0 => LoginStatus::Pending,
+                1 => LoginStatus::Scanned,
+                2 => LoginStatus::Approved,
+                _ => LoginStatus::Rejected,
+            };
+            if attempt.status == LoginStatus::Approved {
+                attempt.credential3 = response.credential3;
+                attempt.credential4 = response.credential4;
+            }
+        }
+        Ok(attempt.status)
+    }
+
+    /// Exchange an approved challenge for real credentials.
+    pub async fn complete_login(&self, attempt: &mut LoginAttempt) -> Result<AccountState> {
+        ensure!(
+            attempt.status == LoginStatus::Approved,
+            "login has not been approved"
+        );
+        let c3 = attempt
+            .credential3
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("approved login lacks credentials"))?;
+        let c4 = attempt
+            .credential4
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("approved login lacks credentials"))?;
+        let inner = Ecdh::generate_for(Curve::P224)?;
+        let request = wire::manual_auth(
+            &attempt.device,
+            &attempt.computer_name,
+            &c3,
+            &c4,
+            &inner.public()?,
+            &[],
+        )?;
+        let (reply, cookie) = self
+            .prelogin(
+                252,
+                "/cgi-bin/micromsg-bin/secmanualauth",
+                &request,
+                &attempt.cookie,
+            )
+            .await?;
+        let fields = p::decode(&reply)?;
+        let code = p::base_code(&fields)?;
+        ensure!(code == 0, "account authentication returned {code}");
+        let account = reduce_auth(&reply, &inner, &attempt.device, &cookie)?;
+        account.validate()?;
+        *self.inner.account.lock().unwrap() = Some(account.clone());
+        attempt.status = LoginStatus::Approved;
+        Ok(account)
+    }
+
+    // ------------------------------------------------------------------ read
+
+    /// One NewSync page. Pass the committed cursor; persist the returned one.
+    pub async fn sync(&self, cursor: &[u8]) -> Result<SyncBatch> {
+        let state = self.require_account()?;
+        let request = wire::sync_request(cursor, &state.device.device_type, 6)?;
+        let reply = self
+            .rpc(138, "/cgi-bin/micromsg-bin/newsync", &request)
+            .await?;
+        wire::decode_sync(&reply, cursor)
+    }
+
+    /// Every sync page available right now, with the newest cursor.
+    pub async fn sync_all(
+        &self,
+        cursor: &[u8],
+        max_pages: usize,
+    ) -> Result<(Vec<AddMessage>, Vec<u8>)> {
+        let state = self.require_account()?;
+        let mut cursor = cursor.to_vec();
+        let mut messages = Vec::new();
+        for _ in 0..max_pages {
+            let batch = self.sync(&cursor).await?;
+            for command in &batch.commands {
+                if command.id == 5 {
+                    if let Ok(message) =
+                        wire::decode_add_message(&command.payload, &state.own_username)
+                    {
+                        messages.push(message);
+                    }
+                }
+            }
+            cursor = batch.cursor.clone();
+            if !batch.continuation {
+                break;
+            }
+        }
+        Ok((messages, cursor))
+    }
+
+    /// Walk the `initcontact` pages and return every identity in the account.
+    pub async fn contact_identities(&self, max_pages: usize) -> Result<Vec<String>> {
+        let state = self.require_account()?;
+        let mut out = Vec::new();
+        let (mut cseq, mut rseq) = (0u32, 0u32);
+        for _ in 0..max_pages {
+            let request = wire::init_contacts_request(&state.own_username, cseq, rseq)?;
+            let reply = self
+                .rpc(851, "/cgi-bin/micromsg-bin/initcontact", &request)
+                .await?;
+            let page: InitContactPage = wire::decode_init_contacts(&reply)?;
+            out.extend(page.usernames.iter().cloned());
+            let (nc, nr) = (page.contact_sequence, page.room_sequence);
+            if !page.more || (nc == cseq && nr == rseq) {
+                break;
+            }
+            cseq = nc;
+            rseq = nr;
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Look up 1..=2 identities in full.
+    pub async fn lookup_contacts(&self, usernames: &[String]) -> Result<Vec<Contact>> {
+        let state = self.require_account()?;
+        let request = wire::contact_request(&state, usernames)?;
+        let reply = self
+            .rpc(182, "/cgi-bin/micromsg-bin/getcontact", &request)
+            .await?;
+        wire::decode_contacts(&reply, usernames)
+    }
+
+    pub async fn heartbeat(&self, cursor: &[u8]) -> Result<wire::Heartbeat> {
+        let state = self.require_account()?;
+        let request = wire::heartbeat_request(&state, cursor)?;
+        let reply = self
+            .rpc(518, "/cgi-bin/micromsg-bin/heartbeat", &request)
+            .await?;
+        wire::decode_heartbeat(&reply)
+    }
+
+    // ----------------------------------------------------------------- write
+
+    /// Send a plain text message to a contact or a group.
+    pub async fn send_text(&self, destination: &str, content: &str) -> Result<SendReceipt> {
+        let client_id = random::<4>().map(u32::from_le_bytes)? | 1;
+        self.send_typed(destination, content, 1, client_id).await
+    }
+
+    pub async fn send_typed(
+        &self,
+        destination: &str,
+        content: &str,
+        msg_type: u32,
+        client_id: u32,
+    ) -> Result<SendReceipt> {
+        let request =
+            wire::typed_send_request(destination, content, msg_type, wire::unix_time()?, client_id)?;
+        let reply = self
+            .rpc(522, "/cgi-bin/micromsg-bin/newsendmsg", &request)
+            .await?;
+        wire::decode_send(&reply, destination, client_id)
+    }
+
+    pub async fn logout(&self) -> Result<()> {
+        let state = self.require_account()?;
+        let request = wire::logout_request(&state)?;
+        self.rpc(282, "/cgi-bin/micromsg-bin/logout", &request).await?;
+        self.invalidate_ticket();
+        Ok(())
+    }
+}
+
+fn reduce_auth(plain: &[u8], inner: &Ecdh, device: &DeviceProfile, cookie: &[u8]) -> Result<AccountState> {
+    let f = p::decode(plain)?;
+    ensure!(p::base_code(&f)? == 0, "rejected auth response");
+    let mask = u32::try_from(p::scalar(&f, 2)?)?;
+    ensure!(mask & 1 != 0, "auth response has no key section");
+    let auth = p::data(&f, 3)?;
+    let a = p::decode(auth)?;
+    let uin = u32::try_from(p::scalar(&a, 1)?)?;
+    ensure!(uin != 0, "auth UIN missing");
+    let (session, request_key, response_key) = account_keys(inner, auth)?;
+
+    let mut own_username = String::new();
+    if let Some(account) = p::optional_data(&f, 4)? {
+        let account = p::decode(account)?;
+        if let Some(name) = p::optional_data(&account, 1)? {
+            own_username = std::str::from_utf8(name)?.to_string();
+        }
+    }
+    ensure!(!own_username.is_empty(), "auth response has no account name");
+    let key_info = p::optional_data(&a, 10)?
+        .map(p::unbuffer)
+        .transpose()?
+        .unwrap_or_default();
+
+    let state = AccountState {
+        device: device.clone(),
+        uin,
+        own_username,
+        cookie: cookie.to_vec(),
+        session_key: session,
+        request_key,
+        response_key,
+        key_info,
+        long_host: DEFAULT_LONG_HOST.into(),
+        short_host: DEFAULT_SHORT_HOST.into(),
+    };
+    state.validate()?;
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_profile_shape() {
+        let device = DeviceProfile::generate().unwrap();
+        assert_eq!(device.device_id.len(), 16);
+        assert!(device.device_id.starts_with(b"l"));
+        assert_eq!(device.device_type, DEVICE_TYPE);
+        let mut broken = device.clone();
+        broken.device_id.pop();
+        assert!(broken.validate().is_err());
+    }
+}

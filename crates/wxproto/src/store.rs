@@ -1,0 +1,84 @@
+//! On-disk account state so a phone scan is needed only once.
+
+use crate::client::AccountState;
+use anyhow::{ensure, Result};
+use std::path::{Path, PathBuf};
+
+/// A directory holding one account file plus the sync cursor.
+#[derive(Clone)]
+pub struct AccountStore {
+    root: PathBuf,
+}
+
+/// A cursor plus everything the chat list needs to survive a restart.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalState {
+    pub cursor: Vec<u8>,
+    pub own_username: String,
+    #[serde(default)]
+    pub contacts: Vec<crate::media::StoredContact>,
+    #[serde(default)]
+    pub chats: Vec<crate::media::StoredChat>,
+    #[serde(default)]
+    pub messages: Vec<crate::media::StoredMessage>,
+}
+
+impl AccountStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn account_path(&self) -> PathBuf {
+        self.root.join("account.json")
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.root.join("local-state.json")
+    }
+
+    /// Persist the secrets. The file contains session keys, so treat it as such.
+    pub fn save_account(&self, state: &AccountState) -> Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        let json = serde_json::to_vec_pretty(state)?;
+        let tmp = self.account_path().with_extension("tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, self.account_path())?;
+        Ok(())
+    }
+
+    pub fn load_account(&self) -> Result<AccountState> {
+        let raw = std::fs::read(self.account_path())?;
+        let state: AccountState = serde_json::from_slice(&raw)?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn has_account(&self) -> bool {
+        self.account_path().is_file()
+    }
+
+    pub fn save_state(&self, state: &LocalState) -> Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        let json = serde_json::to_vec_pretty(state)?;
+        let tmp = self.state_path().with_extension("tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, self.state_path())?;
+        Ok(())
+    }
+
+    pub fn load_state(&self) -> Result<LocalState> {
+        ensure!(self.state_path().is_file(), "no local state yet");
+        Ok(serde_json::from_slice(&std::fs::read(self.state_path())?)?)
+    }
+
+    /// Load local state, or a default one seeded with the account name.
+    pub fn load_or_default(&self, own_username: &str) -> LocalState {
+        let mut state = self.load_state().unwrap_or_default();
+        state.own_username = own_username.to_string();
+        state
+    }
+}

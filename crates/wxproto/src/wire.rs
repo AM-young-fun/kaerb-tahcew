@@ -1,0 +1,782 @@
+//! Typed CGI payloads.
+//!
+//! Each function here encodes exactly one request or decodes exactly one reply
+//! of the WeChat native ("mm") protocol. Field numbers are the contract; the
+//! CGI numbers used to carry each payload live in [`crate::client`].
+
+use crate::crypto::{cbc_decrypt, md5};
+use crate::protobuf as p;
+use crate::{AccountState, DeviceProfile};
+use anyhow::{bail, ensure, Result};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
+
+pub fn unix_time() -> Result<u32> {
+    Ok(u32::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    )?)
+}
+
+fn text(value: &str, max: usize, empty: bool) -> Result<&[u8]> {
+    ensure!(
+        (empty || !value.is_empty()) && !value.contains('\0') && value.len() <= max,
+        "invalid text input"
+    );
+    Ok(value.as_bytes())
+}
+
+/// The `BaseRequest` every authenticated CGI starts with.
+pub fn base_request(profile: &DeviceProfile, uin: u32, task: u32) -> Result<Vec<u8>> {
+    profile.validate()?;
+    p::message(&[
+        p::bytes(1, &[0]),
+        p::uint(2, u64::from(uin)),
+        p::bytes(3, &profile.device_id),
+        p::int32(4, profile.client_version),
+        p::bytes(5, text(&profile.device_type, 1024, false)?),
+        p::uint(6, u64::from(task)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// login
+// ---------------------------------------------------------------------------
+
+pub fn qr_request(profile: &DeviceProfile, computer_name: &str) -> Result<Vec<u8>> {
+    p::message(&[
+        p::bytes(1, &base_request(profile, 0, 0)?),
+        p::bytes(2, &p::buffer(&random16()?)),
+        p::uint(3, 0),
+        p::bytes(4, text(computer_name, 255, false)?),
+    ])
+}
+
+fn random16() -> Result<[u8; 16]> {
+    crate::crypto::random::<16>()
+}
+
+pub struct QrResponse {
+    pub image: Vec<u8>,
+    pub identifier: Vec<u8>,
+    pub notify_key: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn decode_qr(input: &[u8]) -> Result<QrResponse> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "QR service returned {code}");
+    let image = p::unbuffer(p::data(&f, 2)?)?;
+    let identifier = p::data(&f, 3)?.to_vec();
+    p::scalar(&f, 4)?;
+    let notify_key = p::unbuffer(p::data(&f, 5)?)?;
+    ensure!(
+        !identifier.is_empty()
+            && identifier.len() <= 4096
+            && !notify_key.is_empty()
+            && notify_key.len() <= 1024,
+        "invalid QR state"
+    );
+    ensure!(
+        image.len() >= 33 && image[..8] == *b"\x89PNG\r\n\x1a\n" && image[12..16] == *b"IHDR",
+        "invalid QR image"
+    );
+    let width = u32::from_be_bytes(image[16..20].try_into()?);
+    let height = u32::from_be_bytes(image[20..24].try_into()?);
+    ensure!(
+        (21..=4096).contains(&width) && (21..=4096).contains(&height),
+        "QR image dimensions invalid"
+    );
+    Ok(QrResponse {
+        image,
+        identifier,
+        notify_key,
+        width,
+        height,
+    })
+}
+
+pub fn poll_request(profile: &DeviceProfile, identifier: &[u8], unix_time_ms: u64) -> Result<Vec<u8>> {
+    ensure!(
+        !identifier.is_empty() && identifier.len() <= 4096,
+        "invalid login identifier"
+    );
+    let timestamp = (u128::from(unix_time_ms) & 0xffff_ffff) as u64 / 1000;
+    p::message(&[
+        p::bytes(1, &base_request(profile, 0, 0)?),
+        p::bytes(2, &p::buffer(&random16()?)),
+        p::bytes(3, identifier),
+        p::uint(4, timestamp),
+        p::uint(5, 0),
+    ])
+}
+
+pub struct PollResponse {
+    pub status: Option<u32>,
+    pub credential3: Option<Vec<u8>>,
+    pub credential4: Option<Vec<u8>>,
+    /// Server asked the client to prove it is on the same LAN as the phone.
+    pub lan_challenge: bool,
+}
+
+pub fn decode_poll(input: &[u8], notify_key: &[u8]) -> Result<PollResponse> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "login poll returned {code}");
+    let Some(pkg) = p::optional_data(&f, 3)? else {
+        return Ok(PollResponse {
+            status: None,
+            credential3: None,
+            credential4: None,
+            lan_challenge: false,
+        });
+    };
+    let pkg = p::decode(pkg)?;
+    let ciphertext = p::unbuffer(p::data(&pkg, 1)?)?;
+    p::scalar(&pkg, 2)?;
+    let notify = p::decode(&cbc_decrypt(&ciphertext, notify_key)?)?;
+    let lan_challenge = match p::optional_data(&notify, 17)? {
+        Some(buffer) => {
+            let extension = p::decode(&p::unbuffer(buffer)?)?;
+            matches!(p::optional(&extension, 1)?, Some(p::Value::Varint(state)) if *state == 11)
+        }
+        None => false,
+    };
+    let status = u32::try_from(p::scalar(&notify, 2)?)?;
+    if status == 2 && !lan_challenge {
+        ensure!(
+            p::optional_data(&notify, 3)?.is_some_and(|b| !b.is_empty())
+                && p::optional_data(&notify, 4)?.is_some_and(|b| !b.is_empty()),
+            "approved login lacks credentials"
+        );
+    }
+    Ok(PollResponse {
+        status: Some(status),
+        credential3: p::optional_data(&notify, 3)?.map(Vec::from),
+        credential4: p::optional_data(&notify, 4)?.map(Vec::from),
+        lan_challenge,
+    })
+}
+
+/// `secmanualauth`: exchange the approved credentials for a real session.
+pub fn manual_auth(
+    profile: &DeviceProfile,
+    computer_name: &str,
+    c3: &[u8],
+    c4: &[u8],
+    point: &[u8],
+    key_info: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(
+        !c3.is_empty() && !c4.is_empty() && point.len() == 57 && point[0] == 4,
+        "invalid manual auth inputs"
+    );
+    let rsa = p::message(&[
+        p::bytes(1, &p::buffer(&random16()?)),
+        p::bytes(
+            2,
+            &p::message(&[p::int32(1, 713), p::bytes(2, &p::buffer(point))])?,
+        ),
+        p::bytes(3, c3),
+        p::bytes(4, c4),
+        p::bytes(5, &[]),
+    ])?;
+    let wt = p::message(&[p::bytes(1, &[]), p::bytes(4, &p::buffer(&[0]))])?;
+    let mut base = vec![p::bytes(2, &wt)];
+    if !key_info.is_empty() {
+        base.push(p::bytes(5, &p::buffer(key_info)));
+    }
+    let aes = p::message(&[
+        p::bytes(1, &base_request(profile, 0, 1)?),
+        p::bytes(2, &p::message(&base)?),
+        p::uint(5, 0),
+        p::bytes(8, text(computer_name, 255, false)?),
+        p::bytes(9, profile.device_type.as_bytes()),
+        p::bytes(11, &[]),
+        p::int32(13, 1000),
+        p::bytes(19, b"0"),
+        p::uint(22, 2),
+    ])?;
+    p::message(&[p::bytes(1, &rsa), p::bytes(2, &aes)])
+}
+
+/// `logout`.
+pub fn logout_request(state: &AccountState) -> Result<Vec<u8>> {
+    p::message(&[p::bytes(1, &base_request(&state.device, state.uin, 0)?)])
+}
+
+// ---------------------------------------------------------------------------
+// sync
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct SyncCommand {
+    pub id: i32,
+    pub payload: Vec<u8>,
+}
+
+pub struct SyncBatch {
+    pub flags: u32,
+    pub cursor: Vec<u8>,
+    pub commands: Vec<SyncCommand>,
+    pub continuation: bool,
+}
+
+/// A NewSync page request. `cursor` is a serialized `SyncKey`; the empty slice
+/// means "start from the beginning".
+pub fn sync_request(cursor: &[u8], device_type: &str, scene: u32) -> Result<Vec<u8>> {
+    let wire_cursor: &[u8] = if cursor.is_empty() { &[0] } else { cursor };
+    ensure!(wire_cursor.len() <= 65536, "invalid sync cursor");
+    p::message(&[
+        p::bytes(1, &p::uint(1, 0)),
+        p::uint(2, 7),
+        p::bytes(3, &p::buffer(wire_cursor)),
+        p::uint(4, u64::from(scene)),
+        p::bytes(5, text(device_type, 1024, false)?),
+        p::uint(9, 0),
+    ])
+}
+
+/// `SyncKey` entries as `(key, value)` pairs.
+pub fn decode_cursor(input: &[u8]) -> Result<Vec<(u32, u32)>> {
+    let f = p::decode(input)?;
+    let mut out = Vec::new();
+    for item in f.iter().filter(|f| f.number == 2) {
+        let p::Value::Bytes(v) = &item.value else {
+            bail!("invalid cursor entry");
+        };
+        let nested = p::decode(v)?;
+        out.push((
+            u32::try_from(p::scalar(&nested, 1)?)?,
+            u32::try_from(p::scalar(&nested, 2)?)?,
+        ));
+    }
+    Ok(out)
+}
+
+/// Merge a returned `SyncKey` into the committed one, per-key maximum.
+pub fn apply_cursor(prior: &[u8], incoming: &[u8], code: i32) -> Result<Vec<u8>> {
+    if incoming.is_empty() {
+        return Ok(prior.to_vec());
+    }
+    if prior.is_empty() || code == -2006 {
+        return Ok(incoming.to_vec());
+    }
+    let mut merged = BTreeMap::new();
+    for (k, v) in decode_cursor(prior)? {
+        merged.insert(k, v);
+    }
+    for (k, v) in decode_cursor(incoming)? {
+        let slot = merged.entry(k).or_insert(0);
+        *slot = (*slot).max(v);
+    }
+    let mut out = vec![p::uint(1, merged.len() as u64)];
+    for (k, v) in merged {
+        out.push(p::bytes(
+            2,
+            &p::message(&[p::uint(1, u64::from(k)), p::uint(2, u64::from(v))])?,
+        ));
+    }
+    p::message(&out)
+}
+
+#[derive(Clone, Debug)]
+pub struct AddMessage {
+    pub from: String,
+    pub to: String,
+    /// The conversation this message belongs to (sender for groups).
+    pub peer: String,
+    pub outgoing: bool,
+    pub server_message_id: Option<String>,
+    pub message_type: i32,
+    pub content: Vec<u8>,
+    pub content_text: Option<String>,
+    pub created_at: u32,
+    pub sequence: Option<u32>,
+}
+
+fn sk_string(f: &[p::Field], n: u32) -> Result<Vec<u8>> {
+    let nested = p::decode(p::data(f, n)?)?;
+    Ok(p::optional_data(&nested, 1)?.unwrap_or_default().to_vec())
+}
+
+pub fn is_group_id(value: &str) -> bool {
+    value.ends_with("@chatroom") || value.ends_with("@im.chatroom")
+}
+
+/// Decode a NewSync command 5 (`AddMsg`).
+pub fn decode_add_message(input: &[u8], own_username: &str) -> Result<AddMessage> {
+    let f = p::decode(input)?;
+    let from = String::from_utf8(sk_string(&f, 2)?)?;
+    let to = String::from_utf8(sk_string(&f, 3)?)?;
+    ensure!(
+        !from.is_empty() && !to.is_empty() && own_username.len() <= 512,
+        "invalid message identities"
+    );
+    let message_type = p::scalar(&f, 4)? as u32 as i32;
+    let peer = if message_type == 10000 {
+        from.clone()
+    } else if from == own_username {
+        to.clone()
+    } else {
+        from.clone()
+    };
+    let content = sk_string(&f, 5)?;
+    let content_text = String::from_utf8(content.clone()).ok();
+    let server_message_id = match p::optional(&f, 12)? {
+        Some(p::Value::Varint(v)) if *v != 0 => Some(v.to_string()),
+        _ => None,
+    };
+    Ok(AddMessage {
+        from,
+        to,
+        peer,
+        outgoing: false,
+        server_message_id,
+        message_type,
+        content,
+        content_text,
+        created_at: u32::try_from(p::scalar(&f, 9)?)?,
+        sequence: match p::optional(&f, 13)? {
+            Some(p::Value::Varint(v)) => Some(u32::try_from(*v)?),
+            _ => None,
+        },
+    })
+}
+
+pub struct Heartbeat {
+    pub next_interval: u32,
+    pub selector: u32,
+}
+
+pub fn heartbeat_request(state: &AccountState, cursor: &[u8]) -> Result<Vec<u8>> {
+    p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::uint(2, u64::from(unix_time()?)),
+        p::bytes(3, &p::buffer(cursor)),
+    ])
+}
+
+pub fn decode_heartbeat(input: &[u8]) -> Result<Heartbeat> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "heartbeat returned {code}");
+    Ok(Heartbeat {
+        next_interval: u32::try_from(p::scalar(&f, 2)?)?,
+        selector: u32::try_from(p::scalar(&f, 3)?)?,
+    })
+}
+
+/// Decode a batch of sync commands out of a NewSync reply.
+pub fn decode_sync(input: &[u8], prior: &[u8]) -> Result<SyncBatch> {
+    let f = p::decode(input)?;
+    let code = p::scalar(&f, 1)? as u32 as i32;
+    if code != -2006 && code != 0 {
+        bail!("sync service returned {code}");
+    }
+    let list = p::decode(p::data(&f, 2)?)?;
+    let flags = u32::try_from(p::scalar(&f, 3)?)?;
+    let incoming = p::unbuffer(p::data(&f, 4)?)?;
+    let mut commands = Vec::new();
+    for field in list.iter().filter(|f| f.number == 2) {
+        let p::Value::Bytes(v) = &field.value else {
+            bail!("invalid sync command");
+        };
+        let item = p::decode(v)?;
+        commands.push(SyncCommand {
+            id: p::scalar(&item, 1)? as u32 as i32,
+            payload: p::unbuffer(p::data(&item, 2)?)?,
+        });
+    }
+    let cursor = apply_cursor(prior, &incoming, code)?;
+    let sent: &[u8] = if prior.is_empty() { &[0] } else { prior };
+    Ok(SyncBatch {
+        flags,
+        cursor,
+        continuation: flags & 7 != 0 && incoming != sent,
+        commands,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// send text
+// ---------------------------------------------------------------------------
+
+/// Native `SuperFastHash` of a caller-chosen task id, used as the client
+/// message id. Not content-derived and not a server idempotency guarantee.
+pub fn client_message_id(data: &[u8]) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
+    let word = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]) as u32;
+    let signed = |i: usize| data[i] as i8 as i32 as u32;
+    let mut h = data.len() as u32;
+    let mut pos = 0usize;
+    for _ in 0..data.len() / 4 {
+        h = h.wrapping_add(word(pos));
+        let tmp = (word(pos + 2) << 11) ^ h;
+        h = (h << 16) ^ tmp;
+        pos += 4;
+        h = h.wrapping_add(h >> 11);
+    }
+    match data.len() & 3 {
+        3 => {
+            h = h.wrapping_add(word(pos));
+            h = (h << 16) ^ h ^ (signed(pos + 2) << 18);
+            h = h.wrapping_add(h >> 11);
+        }
+        2 => {
+            h = h.wrapping_add(word(pos));
+            h ^= h << 11;
+            h = h.wrapping_add(h >> 17);
+        }
+        1 => {
+            h = h.wrapping_add(signed(pos));
+            h ^= h << 10;
+            h = h.wrapping_add(h >> 1);
+        }
+        _ => {}
+    }
+    h ^= h << 3;
+    h = h.wrapping_add(h >> 5);
+    h ^= h << 4;
+    h = h.wrapping_add(h >> 17);
+    h ^= h << 25;
+    h.wrapping_add(h >> 6)
+}
+
+/// `newsendmsg` request for a plain text message (`Type` 1).
+pub fn text_send_request(
+    destination: &str,
+    content: &str,
+    created_at: u32,
+    client_id: u32,
+) -> Result<Vec<u8>> {
+    typed_send_request(destination, content, 1, created_at, client_id)
+}
+
+/// `newsendmsg` request with an explicit message type.
+pub fn typed_send_request(
+    destination: &str,
+    content: &str,
+    msg_type: u32,
+    created_at: u32,
+    client_id: u32,
+) -> Result<Vec<u8>> {
+    ensure!(
+        created_at > 0 && client_id > 0,
+        "invalid send timestamp/client id"
+    );
+    let item = p::message(&[
+        p::bytes(1, &p::bytes(1, text(destination, 256, false)?)),
+        p::bytes(2, text(content, 64 * 1024, false)?),
+        p::uint(3, u64::from(msg_type)),
+        p::uint(4, u64::from(created_at)),
+        p::uint(5, u64::from(client_id)),
+    ])?;
+    p::message(&[p::uint(1, 1), p::bytes(2, &item)])
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SendReceipt {
+    pub accepted: bool,
+    pub code: Option<i32>,
+    pub server_message_id: Option<String>,
+    pub destination_matches: bool,
+    pub client_id_matches: bool,
+}
+
+pub fn decode_send(input: &[u8], destination: &str, client_id: u32) -> Result<SendReceipt> {
+    let f = p::decode(input)?;
+    let code = p::scalar(&f, 1)? as u32 as i32;
+    if code != 0 {
+        return Ok(SendReceipt {
+            accepted: false,
+            code: Some(code),
+            server_message_id: None,
+            destination_matches: false,
+            client_id_matches: false,
+        });
+    }
+    let _ = p::scalar(&f, 2)?;
+    let list: Vec<_> = f.iter().filter(|f| f.number == 3).collect();
+    ensure!(list.len() == 1, "send response cardinality differs");
+    let p::Value::Bytes(raw) = &list[0].value else {
+        bail!("invalid send response");
+    };
+    let item = p::decode(raw)?;
+    let item_code = p::scalar(&item, 1)? as u32 as i32;
+    let returned = p::decode(p::data(&item, 2)?)?;
+    let id = if item_code == 0 && p::scalar(&item, 5)? == u64::from(client_id) {
+        Some(p::scalar(&item, 8)?.to_string())
+    } else {
+        None
+    };
+    Ok(SendReceipt {
+        accepted: item_code == 0,
+        code: Some(item_code),
+        server_message_id: id,
+        destination_matches: p::data(&returned, 1)? == destination.as_bytes(),
+        client_id_matches: p::scalar(&item, 4)? == u64::from(client_id),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// contacts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Contact {
+    pub username: String,
+    pub nickname: Option<String>,
+    pub remark: Option<String>,
+    pub alias: Option<String>,
+    pub verify_flag: u32,
+    pub contact_type: u32,
+    pub is_group: bool,
+    pub small_avatar_url: Option<String>,
+    pub large_avatar_url: Option<String>,
+}
+
+fn raw_text(bytes: &[u8]) -> Result<String> {
+    Ok(std::str::from_utf8(bytes)?.to_string())
+}
+
+fn opt_sk_string(f: &[p::Field], n: u32) -> Result<Option<String>> {
+    let Some(v) = p::optional_data(f, n)? else {
+        return Ok(None);
+    };
+    let nested = p::decode(v)?;
+    Ok(Some(raw_text(
+        p::optional_data(&nested, 1)?.unwrap_or_default(),
+    )?))
+}
+
+pub fn decode_contact(raw: &[u8]) -> Result<Contact> {
+    let f = p::decode(raw)?;
+    let username = opt_sk_string(&f, 1)?.ok_or_else(|| anyhow::anyhow!("contact has no id"))?;
+    ensure!(!username.is_empty(), "empty contact identity");
+    let direct = |n: u32| -> Result<Option<String>> {
+        p::optional_data(&f, n)?.map(raw_text).transpose()
+    };
+    let verify_flag = p::optional_scalar(&f, 8)?.unwrap_or(0) as u32;
+    let contact_type = p::optional_scalar(&f, 13)?.unwrap_or(0) as u32;
+    Ok(Contact {
+        is_group: is_group_id(&username),
+        username,
+        nickname: opt_sk_string(&f, 2)?,
+        remark: opt_sk_string(&f, 10)?,
+        alias: direct(30)?,
+        verify_flag,
+        contact_type,
+        small_avatar_url: direct(40)?,
+        large_avatar_url: direct(39)?,
+    })
+}
+
+/// `getcontact`: batch lookup of 1..=2 identities.
+pub fn contact_request(state: &AccountState, usernames: &[String]) -> Result<Vec<u8>> {
+    ensure!(
+        !usernames.is_empty() && usernames.len() <= 2,
+        "contact batch is 1 or 2 identities"
+    );
+    let mut seen = HashSet::new();
+    let mut fields = vec![
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::uint(2, usernames.len() as u64),
+    ];
+    for user in usernames {
+        ensure!(seen.insert(user), "duplicate requested contact");
+        fields.push(p::bytes(3, &p::bytes(1, text(user, 256, false)?)));
+    }
+    fields.extend([p::uint(4, 0), p::uint(6, 0)]);
+    p::message(&fields)
+}
+
+pub fn decode_contacts(input: &[u8], requested: &[String]) -> Result<Vec<Contact>> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "contact service returned {code}");
+    let mut out = Vec::new();
+    for field in f.iter().filter(|f| f.number == 3) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail!("invalid contact slot");
+        };
+        let fields = p::decode(raw)?;
+        if p::optional_data(&fields, 1)? == Some(&[][..]) {
+            continue;
+        }
+        let record = decode_contact(raw)?;
+        ensure!(
+            requested.is_empty() || requested.contains(&record.username),
+            "unrequested contact {}",
+            record.username
+        );
+        out.push(record);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InitContactPage {
+    pub contact_sequence: u32,
+    pub room_sequence: u32,
+    pub more: bool,
+    pub usernames: Vec<String>,
+}
+
+pub fn init_contacts_request(username: &str, contact_sequence: u32, room_sequence: u32) -> Result<Vec<u8>> {
+    p::message(&[
+        p::bytes(1, text(username, 256, false)?),
+        p::uint(2, u64::from(contact_sequence)),
+        p::uint(3, u64::from(room_sequence)),
+    ])
+}
+
+pub fn decode_init_contacts(input: &[u8]) -> Result<InitContactPage> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "contact bootstrap returned {code}");
+    let opt = |n: u32| -> Result<u32> {
+        Ok(match p::optional(&f, n)? {
+            Some(p::Value::Varint(v)) => u32::try_from(*v)?,
+            None => 0,
+            _ => bail!("invalid contact cursor field"),
+        })
+    };
+    let mut usernames = Vec::new();
+    let mut seen = HashSet::new();
+    for field in f.iter().filter(|f| f.number == 5) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail!("invalid contact identifier");
+        };
+        let user = raw_text(raw)?;
+        ensure!(
+            !user.is_empty() && user.len() <= 512 && seen.insert(user.clone()),
+            "invalid contact bootstrap identity"
+        );
+        usernames.push(user);
+    }
+    Ok(InitContactPage {
+        contact_sequence: opt(2)?,
+        room_sequence: opt(3)?,
+        more: opt(4)? != 0,
+        usernames,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// group roster
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RoomRoster {
+    pub room_id: String,
+    pub version: u32,
+    pub members: Vec<String>,
+    pub display_names: Vec<Option<String>>,
+}
+
+pub fn room_request(state: &AccountState, room_id: &str, version: u32) -> Result<Vec<u8>> {
+    ensure!(is_group_id(room_id), "invalid room identity");
+    p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, text(room_id, 256, false)?),
+        p::uint(3, u64::from(version)),
+    ])
+}
+
+pub fn decode_room(input: &[u8], room_id: &str) -> Result<RoomRoster> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "room service returned {code}");
+    let version = u32::try_from(p::scalar(&f, 3)?)?;
+    let member_data = p::decode(p::data(&f, 4)?)?;
+    let mut members = Vec::new();
+    let mut display_names = Vec::new();
+    let mut seen = HashSet::new();
+    for field in member_data.iter().filter(|f| f.number == 2) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail!("invalid member field");
+        };
+        let m = p::decode(raw)?;
+        let username = raw_text(p::data(&m, 1)?)?;
+        ensure!(!username.is_empty() && seen.insert(username.clone()), "bad member");
+        display_names.push(p::optional_data(&m, 3)?.map(raw_text).transpose()?);
+        members.push(username);
+    }
+    Ok(RoomRoster {
+        room_id: room_id.to_string(),
+        version,
+        members,
+        display_names,
+    })
+}
+
+/// `MD5` of a payload as lower-case hex, as the media descriptors need it.
+pub fn md5_hex(bytes: &[u8]) -> String {
+    hex::encode(md5(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_message_id_is_stable_and_nonzero() {
+        let ids: Vec<u32> = ["a", "task-1", "hello world", "1234567890"]
+            .iter()
+            .map(|s| client_message_id(s.as_bytes()))
+            .collect();
+        assert!(ids.iter().all(|v| *v != 0));
+        assert_eq!(client_message_id(b"task-1"), ids[1]);
+        assert_eq!(client_message_id(b""), 0);
+    }
+
+    #[test]
+    fn cursor_merge_keeps_maxima() {
+        let key = |pairs: &[(u32, u32)]| {
+            let mut out = vec![p::uint(1, pairs.len() as u64)];
+            for (k, v) in pairs {
+                out.push(
+                    p::bytes(
+                        2,
+                        &p::message(&[p::uint(1, u64::from(*k)), p::uint(2, u64::from(*v))]).unwrap(),
+                    )
+                    .into(),
+                );
+            }
+            p::message(&out).unwrap()
+        };
+        let prior = key(&[(1, 5), (2, 9)]);
+        let incoming = key(&[(1, 7), (3, 1)]);
+        let merged = apply_cursor(&prior, &incoming, 0).unwrap();
+        let mut pairs = decode_cursor(&merged).unwrap();
+        pairs.sort();
+        assert_eq!(pairs, vec![(1, 7), (2, 9), (3, 1)]);
+        assert_eq!(apply_cursor(&prior, &incoming, -2006).unwrap(), incoming);
+        assert_eq!(apply_cursor(&prior, &[], 0).unwrap(), prior);
+        assert_eq!(apply_cursor(&[], &incoming, 0).unwrap(), incoming);
+    }
+
+    #[test]
+    fn text_send_shape() {
+        let r = text_send_request("u", "hi", 100, 7).unwrap();
+        let f = p::decode(&r).unwrap();
+        assert_eq!(p::scalar(&f, 1).unwrap(), 1);
+        let item = p::decode(p::data(&f, 2).unwrap()).unwrap();
+        assert_eq!(p::scalar(&item, 3).unwrap(), 1);
+        assert_eq!(p::data(&p::decode(p::data(&item, 1).unwrap()).unwrap(), 1).unwrap(), b"u");
+        assert!(text_send_request("u", "hi", 0, 7).is_err());
+    }
+
+    #[test]
+    fn group_ids() {
+        assert!(is_group_id("1@chatroom"));
+        assert!(is_group_id("x@im.chatroom"));
+        assert!(!is_group_id("wxid_abc"));
+    }
+}

@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+state/
+*.png
+!docs/**/*.png
+qr.png

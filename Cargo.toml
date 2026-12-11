@@ -1,0 +1,47 @@
+[workspace]
+members = ["crates/wxproto", "crates/wxapi"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+hex = "0.4"
+base64 = "0.22"
+flate2 = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs"] }
+
+# pure-Rust crypto (no OpenSSL)
+aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+cbc = { version = "0.1", default-features = false, features = ["alloc", "block-padding"] }
+md-5 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pem", "pkcs8", "std"] }
+p224 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "std"] }
+rsa = { version = "0.9", default-features = false, features = ["pem", "u64_digit", "std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+pem = "3"
+
+# console QR + api
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+rqrr = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+axum = { version = "0.8", features = ["macros"] }
+tower-http = { version = "0.6", features = ["trace"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
