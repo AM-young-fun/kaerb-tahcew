@@ -143,6 +143,7 @@ MIT, see [LICENSE](LICENSE). Third-party components:
 crates/wxproto/src/     protocol implementation
 crates/wxproto/vendor/  SILK SDK, verbatim (see THIRD-PARTY.md and its LICENSE files)
 crates/wxapi/src/       HTTP API + console login
+docs/RUNBOOK.md         step by step: scan, what to expect, what to do
 docs/STATUS.md          what is proven vs not, and why
 docs/PROTOCOL.md        byte-level protocol reference
 docs/VERIFY.md          ordered verification walkthrough
