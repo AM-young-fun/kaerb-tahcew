@@ -2,6 +2,8 @@
 #
 #   scripts\verify-all.ps1              # build first
 #   scripts\verify-all.ps1 -NoBuild     # reuse the binaries
+#                                      (release: the rehearsal and the smoke drive
+#                                       those, so build release first)
 #   scripts\verify-all.ps1 -SkipLive    # skip the three probes that touch WeChat
 #
 # This is the script behind the dated "last full verification" line in
