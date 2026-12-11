@@ -273,3 +273,17 @@ in field 10**, not field 1.
 5. `uploadvoice` puts its return code in field 10.
 6. A LAN challenge is not approval.
 7. `-301` means "change IDC", and the retry must reuse the request bytes.
+
+## The CGI number in the header is advisory (verified live)
+
+The service dispatches a short link on the **URL path**. The number in the
+business header is not what routes: a getloginqrcode labelled 232, 999 or
+1 all reach the same CGI and return a usable challenge, and every reply comes
+back labelled 502 - the service's own canonical number for that path.
+
+This matters twice. It means the id table cannot break the short link (both are
+sent anyway), and it means a reply whose number differs from the request's is
+still the reply to that request, so the decoder must not reject it. Only the
+encryption mode is binding, because that is what the payload is sealed with.
+
+examples/cgi_dispatch_probe.rs reproduces the experiment; it needs no login.
