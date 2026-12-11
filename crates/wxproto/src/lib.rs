@@ -68,6 +68,6 @@ pub use client::{
     AccountState, Client, DeviceProfile, LoginAttempt, LoginStatus, PendingAuth,
     CLIENT_VERSION, DEVICE_TYPE,
 };
-pub use wire::{AddMessage, Contact, SendReceipt, SyncBatch};
+pub use wire::{AddMessage, Contact, RoomRoster, SendReceipt, SyncBatch};
 pub use qr::console_qr;
 pub use store::AccountStore;

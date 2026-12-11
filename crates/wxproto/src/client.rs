@@ -629,6 +629,17 @@ impl Client {
         wire::decode_contacts(&reply, usernames)
     }
 
+    /// Full member roster of a group (`getchatroommemberdetail`, CGI 551).
+    /// Pass version 0 to force a full list.
+    pub async fn room_members(&self, room_id: &str, version: u32) -> Result<wire::RoomRoster> {
+        let state = self.require_account()?;
+        let request = wire::room_request(&state, room_id, version)?;
+        let reply = self
+            .rpc(551, "/cgi-bin/micromsg-bin/getchatroommemberdetail", &request)
+            .await?;
+        wire::decode_room(&reply, room_id)
+    }
+
     pub async fn heartbeat(&self, cursor: &[u8]) -> Result<wire::Heartbeat> {
         let state = self.require_account()?;
         let request = wire::heartbeat_request(&state, cursor)?;
