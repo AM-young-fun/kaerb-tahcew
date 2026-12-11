@@ -188,29 +188,35 @@ async fn console_login(
     show_qr(&attempt, app_qr, link_holder);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(900);
-    let mut polls: u32 = 0;
+    // Wall-clock, not a poll counter: a challenge silently stops being usable
+    // after a couple of minutes, and a run of transport errors must not stop us
+    // replacing it.
+    let refresh_every = Duration::from_secs(110);
+    let mut refreshed_at = std::time::Instant::now();
     loop {
         if std::time::Instant::now() > deadline {
             anyhow::bail!("login timed out");
         }
+        if refreshed_at.elapsed() > refresh_every {
+            match client.start_qr_login(&computer_name).await {
+                Ok(next) => {
+                    println!("登录码到期，已换新 / challenge replaced");
+                    attempt = next;
+                    show_qr(&attempt, app_qr, link_holder);
+                }
+                Err(e) => eprintln!("re-request QR: {e:#}"),
+            }
+            refreshed_at = std::time::Instant::now();
+        }
         match client.poll_login(&mut attempt).await {
             Ok(LoginStatus::Approved) => break,
             Ok(LoginStatus::Scanned) => std::thread::sleep(Duration::from_millis(1200)),
-            Ok(LoginStatus::Pending) => {
-                // Refresh well before the server side expires the challenge.
-                polls += 1;
-                if polls % 75 == 0 {
-                    attempt = client.start_qr_login(&computer_name).await?;
-                    show_qr(&attempt, app_qr, link_holder);
-                    polls = 0;
-                }
-                std::thread::sleep(Duration::from_millis(2000));
-            }
+            Ok(LoginStatus::Pending) => std::thread::sleep(Duration::from_millis(2000)),
             Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
                 println!("二维码失效，重新获取 / QR expired, requesting a new one");
                 attempt = client.start_qr_login(&computer_name).await?;
                 show_qr(&attempt, app_qr, link_holder);
-                polls = 0;
+                refreshed_at = std::time::Instant::now();
             }
             Err(e) => {
                 let text = e.to_string();
@@ -220,7 +226,7 @@ async fn console_login(
                         Ok(next) => {
                             attempt = next;
                             show_qr(&attempt, app_qr, link_holder);
-                            polls = 0;
+                            refreshed_at = std::time::Instant::now();
                         }
                         Err(e) => eprintln!("re-request QR: {e:#}"),
                     }
@@ -481,17 +487,18 @@ fn err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
 // main
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
 struct Cli {
-    #[serde(default)]
-    state_dir: Option<String>,
-    #[serde(default)]
-    port: Option<u16>,
+    state_dir: PathBuf,
+    port: u16,
+    long_host: Option<String>,
+    short_host: Option<String>,
 }
 
-fn parse_cli() -> (PathBuf, u16) {
+fn parse_cli() -> Cli {
     let mut state_dir = PathBuf::from("state");
     let mut port = 8765u16;
+    let mut long_host = None;
+    let mut short_host = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -504,8 +511,18 @@ fn parse_cli() -> (PathBuf, u16) {
                 port = args[i + 1].parse().unwrap_or(port);
                 i += 2;
             }
+            "--long-host" if i + 1 < args.len() => {
+                long_host = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--short-host" if i + 1 < args.len() => {
+                short_host = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--help" | "-h" => {
-                println!("wxapi [--state-dir DIR] [--port PORT]");
+                println!(
+                    "wxapi [--state-dir DIR] [--port PORT] [--long-host H] [--short-host H]"
+                );
                 std::process::exit(0);
             }
             other => {
@@ -514,7 +531,12 @@ fn parse_cli() -> (PathBuf, u16) {
             }
         }
     }
-    (state_dir, port)
+    Cli {
+        state_dir,
+        port,
+        long_host,
+        short_host,
+    }
 }
 
 #[cfg(windows)]
@@ -534,7 +556,8 @@ fn enable_utf8_console() {
 #[tokio::main]
 async fn main() -> Result<()> {
     enable_utf8_console();
-    let (state_dir, port) = parse_cli();
+    let cli = parse_cli();
+    let (state_dir, port) = (cli.state_dir, cli.port);
     let store = AccountStore::new(&state_dir);
     let timeout = Duration::from_secs(30);
 
@@ -549,6 +572,10 @@ async fn main() -> Result<()> {
         }
         Err(_) => Client::new(timeout),
     };
+    if let (Some(long), Some(short)) = (&cli.long_host, &cli.short_host) {
+        println!("固定机房 / pinned hosts: {long} + {short}");
+        client.set_hosts(long, short)?;
+    }
 
     let own = client.account().map(|a| a.own_username).unwrap_or_default();
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
@@ -585,6 +612,7 @@ async fn main() -> Result<()> {
                 eprintln!("cannot save credentials: {e:#}");
             }
             *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
+            self_check(&client, &state, &store).await;
             sync_loop(client, state, store).await;
         });
     }
@@ -607,6 +635,52 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+/// Read-only proof that the account works, printed once after login. Sends
+/// nothing, so it is safe to run before touching a contact.
+async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &AccountStore) {
+    println!("-- 只读自检 / read-only self check --");
+    match client.contact_identities(64).await {
+        Ok(identities) => {
+            println!("通讯录身份: {} 个", identities.len());
+            let mut contacts = Vec::new();
+            for chunk in identities.chunks(2) {
+                if let Ok(records) = client.lookup_contacts(&chunk.to_vec()).await {
+                    for record in records {
+                        contacts.push(wxproto::media::StoredContact {
+                            username: record.username,
+                            nickname: record.nickname,
+                            remark: record.remark,
+                            is_group: record.is_group,
+                        });
+                    }
+                }
+            }
+            println!("联系人明细: {} 个", contacts.len());
+            let hit = contacts
+                .iter()
+                .filter(|c| c.display().contains("张三") || c.username == "张三")
+                .count();
+            println!("名为“张三”的条目: {hit}");
+            let mut guard = state.lock().unwrap();
+            guard.contacts = contacts;
+            guard.persist(store);
+        }
+        Err(e) => eprintln!("通讯录自检失败 / contacts: {e:#}"),
+    }
+    let cursor = state.lock().unwrap().cursor.clone();
+    match client.sync_all(&cursor, 8).await {
+        Ok((messages, cursor)) => {
+            println!("同步消息: {} 条", messages.len());
+            let mut guard = state.lock().unwrap();
+            guard.ingest(&messages);
+            guard.cursor = cursor;
+            guard.persist(store);
+        }
+        Err(e) => eprintln!("同步自检失败 / sync: {e:#}"),
+    }
+    println!("-- 自检结束 / self check done --");
 }
 
 /// One gentle sync, then a deliberately slow poller: the account is shared with
@@ -639,6 +713,6 @@ async fn sync_loop(client: Client, state: Arc<Mutex<LocalState>>, store: Account
     }
 }
 
-/// Silence unused warnings for helpers kept for the media endpoints.
+/// Kept for symmetry with the router; silences an unused-import lint.
 #[allow(dead_code)]
-fn _unused(_: HashMap<String, String>, _: Cli) {}
+fn _unused(_: HashMap<String, String>) {}

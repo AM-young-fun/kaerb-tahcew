@@ -330,11 +330,12 @@ pub fn decode_add_message(input: &[u8], own_username: &str) -> Result<AddMessage
         Some(p::Value::Varint(v)) if *v != 0 => Some(v.to_string()),
         _ => None,
     };
+    let outgoing = from == own_username;
     Ok(AddMessage {
         from,
         to,
         peer,
-        outgoing: false,
+        outgoing,
         server_message_id,
         message_type,
         content,
@@ -380,6 +381,11 @@ pub fn decode_sync(input: &[u8], prior: &[u8]) -> Result<SyncBatch> {
     let list = p::decode(p::data(&f, 2)?)?;
     let flags = u32::try_from(p::scalar(&f, 3)?)?;
     let incoming = p::unbuffer(p::data(&f, 4)?)?;
+    let declared = p::scalar(&list, 1)?;
+    ensure!(
+        declared == list.iter().filter(|f| f.number == 2).count() as u64,
+        "sync command count differs"
+    );
     let mut commands = Vec::new();
     for field in list.iter().filter(|f| f.number == 2) {
         let p::Value::Bytes(v) = &field.value else {
@@ -466,17 +472,35 @@ pub fn typed_send_request(
     created_at: u32,
     client_id: u32,
 ) -> Result<Vec<u8>> {
+    typed_send_request_with_source(destination, content, msg_type, created_at, client_id, None)
+}
+
+/// As [	yped_send_request], with an optional MsgSource appended as item
+/// field 6. An empty source is omitted entirely rather than sent empty.
+pub fn typed_send_request_with_source(
+    destination: &str,
+    content: &str,
+    msg_type: u32,
+    created_at: u32,
+    client_id: u32,
+    source: Option<&str>,
+) -> Result<Vec<u8>> {
     ensure!(
         created_at > 0 && client_id > 0,
         "invalid send timestamp/client id"
     );
-    let item = p::message(&[
+    let mut fields = vec![
         p::bytes(1, &p::bytes(1, text(destination, 256, false)?)),
         p::bytes(2, text(content, 64 * 1024, false)?),
         p::uint(3, u64::from(msg_type)),
         p::uint(4, u64::from(created_at)),
         p::uint(5, u64::from(client_id)),
-    ])?;
+    ];
+    if let Some(source) = source.filter(|s| !s.is_empty()) {
+        ensure!(source.len() <= 256 * 1024, "msg source too large");
+        fields.push(p::bytes(6, source.as_bytes()));
+    }
+    let item = p::message(&fields)?;
     p::message(&[p::uint(1, 1), p::bytes(2, &item)])
 }
 
@@ -501,7 +525,7 @@ pub fn decode_send(input: &[u8], destination: &str, client_id: u32) -> Result<Se
             client_id_matches: false,
         });
     }
-    let _ = p::scalar(&f, 2)?;
+    ensure!(p::scalar(&f, 2)? == 1, "send response declared count differs");
     let list: Vec<_> = f.iter().filter(|f| f.number == 3).collect();
     ensure!(list.len() == 1, "send response cardinality differs");
     let p::Value::Bytes(raw) = &list[0].value else {
@@ -509,8 +533,13 @@ pub fn decode_send(input: &[u8], destination: &str, client_id: u32) -> Result<Se
     };
     let item = p::decode(raw)?;
     let item_code = p::scalar(&item, 1)? as u32 as i32;
+    // Fields 3..=7 must all be present varints; 4 echoes our client id and
+    // 8 is the server message id.
+    for number in 3..=7 {
+        p::scalar(&item, number)?;
+    }
     let returned = p::decode(p::data(&item, 2)?)?;
-    let id = if item_code == 0 && p::scalar(&item, 5)? == u64::from(client_id) {
+    let id = if item_code == 0 {
         Some(p::scalar(&item, 8)?.to_string())
     } else {
         None
@@ -726,14 +755,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_message_id_is_stable_and_nonzero() {
-        let ids: Vec<u32> = ["a", "task-1", "hello world", "1234567890"]
-            .iter()
-            .map(|s| client_message_id(s.as_bytes()))
-            .collect();
-        assert!(ids.iter().all(|v| *v != 0));
-        assert_eq!(client_message_id(b"task-1"), ids[1]);
-        assert_eq!(client_message_id(b""), 0);
+    fn client_message_id_known_answers() {
+        for (input, expected) in [
+            (&b""[..], 0u32),
+            (b"a", 291_415_938),
+            (b"abc", 3_535_673_738),
+            (b"native_test_0123456789", 483_784_200),
+            (&[0xffu8][..], 0),
+            (&[1u8, 2, 0xff][..], 2_571_803_832),
+        ] {
+            assert_eq!(client_message_id(input), expected, "{input:?}");
+        }
+        let all: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(client_message_id(&all), 3_840_866_583);
+        assert_eq!(client_message_id(b"task-1"), client_message_id(b"task-1"));
+    }
+
+    #[test]
+    fn text_send_encoding_known_answers() {
+        // Source: reference vector for
+        // text_send_request_with_source("r", "x", 1, 2, Some("<msgsource/>")).
+        let request =
+            typed_send_request_with_source("r", "x", 1, 1, 2, Some("<msgsource/>")).unwrap();
+        assert_eq!(
+            hex::encode(&request),
+            "0801121c0a030a0172120178180120012802320c3c6d7367736f757263652f3e"
+        );
+        let client_id = client_message_id(b"native_test_0123456789");
+        let mine = typed_send_request("r", "x", 1, 2, client_id).unwrap();
+        let f = p::decode(&mine).unwrap();
+        assert_eq!(p::scalar(&f, 1).unwrap(), 1);
+        let item = p::decode(p::data(&f, 2).unwrap()).unwrap();
+        assert_eq!(p::scalar(&item, 5).unwrap(), u64::from(client_id));
+    }
+
+    #[test]
+    fn add_message_orientation() {
+        let build = |from: &str, to: &str| {
+            p::message(&[
+                p::uint(4, 1),
+                p::bytes(2, &p::bytes(1, from.as_bytes())),
+                p::bytes(3, &p::bytes(1, to.as_bytes())),
+                p::bytes(5, &p::bytes(1, b"hi")),
+                p::uint(9, 7),
+                p::bytes(8, &p::buffer(&[])),
+            ])
+            .unwrap()
+        };
+        let incoming = decode_add_message(&build("peer", "me"), "me").unwrap();
+        assert!(!incoming.outgoing);
+        assert_eq!(incoming.peer, "peer");
+        let outgoing = decode_add_message(&build("me", "peer"), "me").unwrap();
+        assert!(outgoing.outgoing);
+        assert_eq!(outgoing.peer, "peer");
+        // A system notice is always attributed to its sender.
+        let system = p::message(&[
+            p::uint(4, 10000),
+            p::bytes(2, &p::bytes(1, b"room@chatroom")),
+            p::bytes(3, &p::bytes(1, b"me")),
+            p::bytes(5, &p::bytes(1, b"x")),
+            p::uint(9, 7),
+            p::bytes(8, &p::buffer(&[])),
+        ])
+        .unwrap();
+        assert_eq!(
+            decode_add_message(&system, "me").unwrap().peer,
+            "room@chatroom"
+        );
+    }
+
+    #[test]
+    fn send_reply_decoding() {
+        let item = p::message(&[
+            p::int32(1, 0),
+            p::bytes(2, &p::bytes(1, b"dest")),
+            p::uint(3, 1),
+            p::uint(4, 99),
+            p::uint(5, 1),
+            p::uint(6, 1),
+            p::uint(7, 1),
+            p::uint(8, 4242),
+        ])
+        .unwrap();
+        let reply = p::message(&[p::uint(1, 0), p::uint(2, 1), p::bytes(3, &item)]).unwrap();
+        let receipt = decode_send(&reply, "dest", 99).unwrap();
+        assert!(receipt.accepted);
+        assert!(receipt.destination_matches && receipt.client_id_matches);
+        assert_eq!(receipt.server_message_id.as_deref(), Some("4242"));
+        let rejected = p::message(&[p::uint(1, -5i32 as u64), p::uint(2, 0)]).unwrap();
+        assert!(!decode_send(&rejected, "dest", 99).unwrap().accepted);
     }
 
     #[test]
