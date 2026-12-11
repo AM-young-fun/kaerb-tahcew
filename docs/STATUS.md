@@ -17,6 +17,11 @@ claims. Everything below is from this session on this machine.
 
 ## The six requested capabilities
 
+(and a seventh once they worked: `POST /api/send/file`, the `appmsg` attachment. It is
+not in the brief, so it is built and rehearsed but not part of the scan-day list.)
+
+## The six requested capabilities
+
 | # | requirement | implementation | live-verified |
 | --- | --- | --- | --- |
 | 0 | server prints a login link and a QR, scan to log in | `wxapi` console QR + `GET /api/qr` + `.wxapi/login-link.txt` | **yes** (real challenge requested and decoded) |
