@@ -489,27 +489,38 @@ impl Client {
         Ok((reply, code, mode))
     }
 
-    /// Post a short-link packet, retrying once on a transport failure.
+    /// Post a short-link packet, optionally retrying once on a transport
+    /// failure.
+    ///
+    /// `retry` is off for the authenticated CGIs on purpose: the spec is explicit
+    /// that a media range is submitted exactly once because an error *after*
+    /// submission is an uncertain outcome - the request may have been served
+    /// with only the reply lost, and `ClientMsgId` is a scheduling hash rather
+    /// than an idempotency key. A retry there could double a message to the
+    /// contact. The prelogin calls (challenge, poll, credential exchange) are
+    /// safe to repeat.
     ///
     /// Observed live: `short.weixin.qq.com` resolved to a `198.18.x.x` fake
     /// address (a TUN proxy) and one connect timed out. The ticket is dropped
-    /// first, so the retry re-handshakes instead of reusing a session the
-    /// failure may have invalidated.
+    /// first, so a retry re-handshakes instead of reusing a session the failure
+    /// may have invalidated.
     async fn exchange(
         &self,
         path: &str,
         packet: &[u8],
         short_host: &str,
+        retry: bool,
     ) -> Result<Vec<u8>> {
         let short = self.short_session().await?;
         match mmtls::short_exchange(&short, short_host, path, packet, self.inner.timeout).await {
             Ok(reply) => Ok(reply),
-            Err(first) => {
+            Err(first) if retry => {
                 eprintln!("[net] 短连接失败，重试一次 / short link failed, retrying once: {first:#}");
                 self.invalidate_ticket();
                 let short = self.short_session().await?;
                 mmtls::short_exchange(&short, short_host, path, packet, self.inner.timeout).await
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -531,7 +542,7 @@ impl Client {
         let prepared = Prelogin::prepare(plain, &profile, &[])?;
         let packet = prelogin_packet(&prepared, cgi, profile.version, cookie)?;
         let short_host = self.inner.short_host.lock().unwrap().clone();
-        let reply = self.exchange(path, &packet, &short_host).await?;
+        let reply = self.exchange(path, &packet, &short_host, true).await?;
         let envelope = split(&reply)?;
         if strict {
             check_envelope(&envelope)?;
@@ -567,7 +578,7 @@ impl Client {
         let state = self.require_account()?;
         let packet = AuthenticatedPacket::prepare(&state, cgi, body)?;
         let reply = self
-            .exchange(path, &packet.packet, &state.short_host)
+            .exchange(path, &packet.packet, &state.short_host, false)
             .await?;
         let (plain, cookie) = packet.decode_reply(&reply)?;
         if !cookie.is_empty() {
