@@ -132,14 +132,23 @@ pub fn lan_request(
 
 /// Response of [`lan_request`]: the token the phone is expected to present.
 pub fn decode_lan(input: &[u8]) -> Result<String> {
-    let f = p::decode(input)?;
-    let code = p::base_code(&f)?;
+    let outer = p::decode(input)?;
+    let inner = p::decode(p::data(&outer, 1)?)?;
+    let code = p::scalar(&inner, 1)? as u32 as i32;
     ensure!(code == 0, "LAN upload returned {code}");
-    let token = std::str::from_utf8(p::data(&f, 2)?)?.to_string();
-    ensure!(
-        !token.is_empty() && token.len() <= 4096,
-        "invalid LAN token"
-    );
+    // The token is an SKString (`{1: text}`) and it sits beside the return code.
+    // A live reply to a fabricated identifier is exactly
+    // `0a 06 08 00 12 02 0a 00` - ret 0 and an empty wrapped string, both *inside*
+    // field 1, with no top-level field 2 at all. The spec puts the token at the
+    // top level, so accept either place; reading it raw (or with `unbuffer`, which
+    // wants a `{1: length, 2: bytes}` Buffer) got the shape wrong.
+    let packed = match p::optional_data(&outer, 2)? {
+        Some(_) => p::data(&outer, 2)?.to_vec(),
+        None => p::data(&inner, 2)?.to_vec(),
+    };
+    let wrapped = p::decode(&packed)?;
+    let token = String::from_utf8(p::optional_data(&wrapped, 1)?.unwrap_or_default().to_vec())?;
+    ensure!(token.len() <= 4096, "invalid LAN token");
     Ok(token)
 }
 
@@ -1226,6 +1235,43 @@ mod tests {
     /// The three documented tails, for cursor `{1:{1:11, 2:7}}` and message
     /// cursor `b"k"` - quoted so the encoder is byte-exact.
     #[test]
+    fn lan_reply_unwraps_the_token() {
+        // The exact bytes a live `extdeviceuploadlaninfo` returned for a
+        // fabricated identifier: ret 0 inside field 1, then an empty wrapped
+        // string also inside field 1.
+        let live = [0x0a, 0x06, 0x08, 0x00, 0x12, 0x02, 0x0a, 0x00];
+        assert_eq!(decode_lan(&live).unwrap(), "");
+
+        // the same thing with a real-looking token, nested as the live one is
+        let nested = p::message(&[p::bytes(
+            1,
+            &p::message(&[
+                p::int32(1, 0),
+                p::bytes(2, &p::bytes(1, b"a-token")),
+            ])
+            .unwrap(),
+        )])
+        .unwrap();
+        assert_eq!(decode_lan(&nested).unwrap(), "a-token");
+
+        // and as the spec places it, beside the BaseResponse
+        let flat = p::message(&[
+            p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+            p::bytes(2, &p::bytes(1, b"a-token")),
+        ])
+        .unwrap();
+        assert_eq!(decode_lan(&flat).unwrap(), "a-token");
+
+        // a refusal still fails
+        let refused = p::message(&[p::bytes(
+            1,
+            &p::message(&[p::int32(1, -5), p::bytes(2, &p::bytes(1, b"x"))]).unwrap(),
+        )])
+        .unwrap();
+        assert!(decode_lan(&refused).is_err());
+    }
+
+    #[test]
     fn negative_codes_encode_bare() {
         // Live bytes from a real `secmanualauth` refusal: field 1, varint -5,
         // i.e. a bare two's-complement varint and not a zigzag.
@@ -1364,7 +1410,7 @@ mod tests {
 
         let reply = p::message(&[
             p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
-            p::bytes(2, b"synthetic-token"),
+            p::bytes(2, &p::bytes(1, b"synthetic-token")),
         ])
         .unwrap();
         assert_eq!(decode_lan(&reply).unwrap(), "synthetic-token");
