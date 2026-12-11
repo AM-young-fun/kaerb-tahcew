@@ -454,7 +454,17 @@ fn show_qr(
         // was created, so `GET /api/qr` keeps working across a restart.
         let existing = app_qr_dir().join("login-qr.png");
         match std::fs::read(&existing) {
-            Ok(bytes) if !bytes.is_empty() => *app_qr.lock().unwrap() = Some(bytes),
+            Ok(bytes) if !bytes.is_empty() => {
+                // Also recover the encoded content so the helper file stays in
+                // step with the image.
+                if let Some((Some(content), _)) = qr::console_qr(&bytes).ok() {
+                    let _ = std::fs::write(
+                        app_qr_dir().join("login-qr-content.txt"),
+                        format!("{content}\n"),
+                    );
+                }
+                *app_qr.lock().unwrap() = Some(bytes);
+            }
             _ => eprintln!("(resumed challenge has no PNG on disk)"),
         }
         let link = attempt.login_link();
