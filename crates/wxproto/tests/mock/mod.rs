@@ -70,8 +70,9 @@ pub struct State {
     pub sent_videos: usize,
     pub heartbeats: usize,
     pub renewals: usize,
-    /// Set once the sent text has been echoed back through a sync.
-    pub echoed_own: bool,
+    /// How many times the sent text still has to be echoed: the post-send
+    /// round-trip sync eats the first one, so the loop needs a second.
+    pub echo_budget: u32,
     /// Set when a renewal succeeded, and the session key it carried forward.
     pub renewed_ok: bool,
     pub renewed_key: Vec<u8>,
@@ -92,7 +93,11 @@ impl Mock {
         Ok(Self {
             longterm,
             longterm_pem,
-            state: Mutex::new(State { cdn_auth_key: vec![0x5au8; 16], ..Default::default() }),
+            state: Mutex::new(State {
+                cdn_auth_key: vec![0x5au8; 16],
+                echo_budget: 2,
+                ..Default::default()
+            }),
         })
     }
 }
@@ -875,20 +880,16 @@ fn auth_reply(manual_auth: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
 fn sync_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
     // After a send, the next sync carries it back: that is what makes the sync
     // loop raise an event, which the rehearsal asserts.
-    let (echo, mark) = {
+    let (echo, serial) = {
         let guard = mock.state.lock().unwrap();
-        let sent = guard.sent_text.last().cloned();
-        (
-            match (sent, guard.echoed_own) {
-                (Some(text), false) => Some(text),
-                _ => None,
-            },
-            guard.echoed_own,
-        )
+        match (guard.sent_text.last().cloned(), guard.echo_budget) {
+            (Some(text), budget) if budget > 0 => (Some(text), 2 - budget),
+            _ => (None, 0),
+        }
     };
-    eprintln!("mock: sync echo={} mark={}", echo.is_some(), mark);
-    if echo.is_some() && !mark {
-        mock.state.lock().unwrap().echoed_own = true;
+    if echo.is_some() {
+        let mut guard = mock.state.lock().unwrap();
+        guard.echo_budget -= 1;
     }
     let mut state = mock.state.lock().unwrap();
     state.sync_calls += 1;
@@ -913,7 +914,7 @@ fn sync_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
             p::bytes(5, &p::bytes(1, text.as_bytes())),
             p::bytes(8, &p::buffer(&[])),
             p::uint(9, 1_700_000_100),
-            p::uint(12, 5000),
+            p::uint(12, 5000 + u64::from(serial)),
             p::uint(13, 8),
         ])?
     } else {

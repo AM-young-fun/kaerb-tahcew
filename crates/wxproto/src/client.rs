@@ -1065,10 +1065,12 @@ fn serve_lan(listener: tokio::net::TcpListener) {
             let batch = self.sync(&cursor).await?;
             for command in &batch.commands {
                 if command.id == 5 {
-                    if let Ok(message) =
-                        wire::decode_add_message(&command.payload, &state.own_username)
-                    {
-                        messages.push(message);
+                    // Not silent: a command we cannot decode used to disappear
+                    // without a trace, which makes a missing message look like a
+                    // quiet server.
+                    match wire::decode_add_message(&command.payload, &state.own_username) {
+                        Ok(message) => messages.push(message),
+                        Err(e) => eprintln!("sync: unreadable command 5 dropped: {e:#}"),
                     }
                 }
             }

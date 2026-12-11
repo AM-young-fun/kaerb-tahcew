@@ -1,6 +1,6 @@
-设备名 / device name: Jason's Mac mini
+设备名 / device name: Fiona's MacBook Pro
 固定机房 / pinned hosts: 127.0.0.1 + 127.0.0.1
-设备标识 / device id: 6c663531…（UnifiedPCLinux x86_64，已随 state 目录固定）
+设备标识 / device id: 6c363638…（UnifiedPCLinux x86_64，已随 state 目录固定）
 HTTP API: http://127.0.0.1:8768
 发现已保存的登录态 wxid_mock_self / found a saved account, probing it
 保存的会话仍然有效（本页 1 条消息）/ saved session is alive
@@ -13,7 +13,7 @@ HTTP API: http://127.0.0.1:8768
   其中可解析的聊天消息: 0 条
 心跳自检 / heartbeat ok: 服务端建议间隔 240s, selector 7（我们目前每 8s 同步一次）
 -- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
-  CDN 上传自检通过 / probe ok: {"aes_key_hex":"ebb8d3ccee16819ea3775f4cf9ba96f4","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
+  CDN 上传自检通过 / probe ok: {"aes_key_hex":"a97bd03c848ec75fc5311059be56cae0","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
   SILK 编码自检 / encoder ok: 4230 字节, 1 秒样本, 头部 [02, 23, 21, 53, 49, 4c, 4b, 5f, 56, 33]
 -- 自检结束 / self check done --
 sync: 0 new messages
