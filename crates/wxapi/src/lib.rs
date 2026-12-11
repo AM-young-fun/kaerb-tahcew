@@ -718,6 +718,23 @@ pub struct RefreshQuery {
     pub refresh: bool,
 }
 
+/// Re-run the read-only verification on demand. Sends no messages, so it is
+/// safe to call at any time - useful after a restart, or to check again without
+/// restarting the process.
+pub async fn selftest(State(app): State<App>) -> Result<Json<Value>, (StatusCode, String)> {
+    if app.client.account().is_none() {
+        return Err((StatusCode::BAD_GATEWAY, "not logged in".into()));
+    }
+    self_check(&app.client, &app.state, &app.store).await;
+    let state = app.state.lock().unwrap();
+    Ok(Json(json!({
+        "contacts": state.contacts.len(),
+        "chats": state.chats.len(),
+        "messages": state.messages.len(),
+        "cursor_bytes": state.cursor.len(),
+    })))
+}
+
 pub async fn contacts(
     State(app): State<App>,
     Query(query): Query<RefreshQuery>,
@@ -1349,6 +1366,7 @@ pub fn router(app: App) -> Router {
         .route("/api/room", get(room))
         .route("/api/messages", get(history))
         .route("/api/sync", post(sync))
+        .route("/api/selftest", post(selftest))
         .route("/api/send/text", post(send_text))
         .route("/api/send/image", post(send_image))
         .route("/api/send/video", post(send_video))

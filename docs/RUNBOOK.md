@@ -74,6 +74,7 @@ can send again by hand.
 
 ## 4. Sending by hand
 
+    curl -s -X POST http://127.0.0.1:8765/api/selftest   # re-run the read-only check
     curl -s http://127.0.0.1:8765/api/status
     curl -s http://127.0.0.1:8765/api/contacts | jq '.[].display'   # a bare array
     curl -s http://127.0.0.1:8765/api/chats | jq '.chats[] | {display, unread, last_text}'
