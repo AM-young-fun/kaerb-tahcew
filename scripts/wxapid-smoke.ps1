@@ -10,6 +10,7 @@
 #   is 200; qr.png is public; DELETE without a key is 401 and with it is 204, after
 #   which the session 404s; an unknown id is 404; an unbound session answers 200 on
 #   the reads and 502 on a send (so it can never drift to a 500); and POST /v1/sessions
+#   the session list, and an SSE ready event on the session's own stream.
 #   hands back
 #   a real login link.
 param([switch]$NoBuild, [int]$Port = 8798)
@@ -71,6 +72,27 @@ try {
     $list = Invoke-RestMethod "$base/v1/sessions" -Headers $key -TimeoutSec 15
     $ids = @($list.sessions | ForEach-Object { $_.session_id })
     $results["the session list contains it"] = $ids -contains $sid
+
+    # the session's event stream: read a few bytes off the socket, since an SSE
+    # connection never ends on its own
+    $sse = New-Object System.Net.Sockets.TcpClient
+    try {
+        $sse.Connect("127.0.0.1", $Port)
+        $sse.ReceiveTimeout = 5000
+        $req = "GET /v1/sessions/$sid/events HTTP/1.1`r`nHost: 127.0.0.1`r`nx-api-key: smoke-key`r`nAccept: text/event-stream`r`n`r`n"
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($req)
+        $sse.GetStream().Write($bytes, 0, $bytes.Length)
+        $buffer = New-Object byte[] 4096
+        $read = $sse.GetStream().Read($buffer, 0, $buffer.Length)
+        $text = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+        $results["the session's event stream says ready"] = $text -match "event: ready"
+        $results["and it is a text/event-stream"] = $text -match "text/event-stream"
+    } catch {
+        $results["the session's event stream says ready"] = $false
+        $results["and it is a text/event-stream"] = $false
+    } finally {
+        $sse.Close()
+    }
     $results["qr.png is public and is a png"] = (StatusOf "Get" "$base/v1/sessions/$sid/qr.png" @{}) -eq 200
 
     # An unbound session is what a caller pokes before anyone scans. The reads
