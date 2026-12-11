@@ -1315,7 +1315,20 @@ pub async fn main() -> Result<()> {
         });
     }
 
-    let router = Router::new()
+    let router = router(app);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    println!("HTTP API: http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+/// The route table. Split out so a test can drive it over real HTTP: the paths
+/// are what a caller types, and a typo here would otherwise only show up when
+/// someone called it.
+pub fn router(app: App) -> Router {
+    Router::new()
         .route("/", get(|| async { "wxapi: WeChat native protocol HTTP API\n" }))
         .route("/api/status", get(status))
         .route("/api/qr", get(qr_png_handler))
@@ -1331,13 +1344,7 @@ pub async fn main() -> Result<()> {
         .route("/api/send/voice", post(send_voice))
         .route("/api/probe/image", post(probe_image))
         .route("/api/logout", post(logout))
-        .with_state(app);
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    println!("HTTP API: http://{addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
-    Ok(())
+        .with_state(app)
 }
 
 /// Read-only proof that the account works, printed once after login. Sends
