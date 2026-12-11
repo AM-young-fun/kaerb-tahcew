@@ -117,6 +117,7 @@ async fn handlers_work_against_the_mock() -> Result<()> {
         "status reports how far the phone got"
     );
     assert!(body.get("challenge_age_seconds").is_some());
+    assert!(body.get("pending_auth").is_some());
 
     // contacts come from the address book and land in the local state
     let body = wxapi::contacts(

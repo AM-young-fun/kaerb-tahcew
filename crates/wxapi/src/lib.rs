@@ -729,6 +729,9 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "sync_cursor_bytes": state.cursor.len(),
         "login_link": app.login_link.lock().unwrap().clone(),
         "login_phase": *app.login_phase.lock().unwrap(),
+        // An approved-but-unexchanged login on disk: a restart finishes it with
+        // no new scan, so it is worth seeing from outside.
+        "pending_auth": app.store.load_pending().is_some(),
         // The code is only good for about three minutes, so a caller can check
         // freshness instead of guessing.
         "challenge_age_seconds": app
