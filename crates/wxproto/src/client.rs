@@ -765,6 +765,11 @@ impl Client {
                 cookie = next_cookie;
             }
             let (long_host, short_host) = self.hosts();
+            // A scan is the expensive part, so if the reply cannot be read the
+            // shape has to be in the log: the phone's approval is persisted
+            // separately, and a fix plus a restart retries this exchange without
+            // asking for another scan.
+            Self::describe_auth_reply(&reply, &inner);
             let account = reduce_auth(
                 &reply,
                 &inner,
@@ -773,7 +778,8 @@ impl Client {
                 None,
                 &long_host,
                 &short_host,
-            )?;
+            )
+            .inspect_err(|_| Self::dump_auth_reply(&reply))?;
             account.validate()?;
             *self.inner.account.lock().unwrap() = Some(account.clone());
             attempt.status = LoginStatus::Approved;
@@ -820,7 +826,45 @@ impl Client {
         )
     }
 
-    /// Renew a saved session with `secautoauth`; no phone needed. Returns the
+    /// One line about what the auth reply actually contains, so a later failure can
+/// be read off the log instead of guessed.
+fn describe_auth_reply(reply: &[u8], inner: &Ecdh) {
+    if let Ok(fields) = p::decode(reply) {
+        eprintln!(
+            "[login] auth reply: {} 字节, 顶层字段 {:?}, 密钥段 mask={:?}, 密钥信息 {} 字节",
+            reply.len(),
+            fields.iter().map(|f| f.number).collect::<Vec<_>>(),
+            p::optional(&fields, 2).ok().flatten().map(|v| format!("{v:?}")),
+            p::optional_data(&fields, 5)
+                .ok()
+                .flatten()
+                .map(|b| b.len())
+                .unwrap_or(0),
+        );
+        if let Ok(Some(raw)) = p::optional_data(&fields, 3) {
+            if let Ok(auth) = p::decode(raw) {
+                eprintln!(
+                    "[login]   AuthSect 字段 {:?}, 其中字段 19={:?}（0x4 表示会话密钥被包了）",
+                    auth.iter().map(|f| f.number).collect::<Vec<_>>(),
+                    p::optional(&auth, 19).ok().flatten().map(|v| format!("{v:?}")),
+                );
+            }
+        }
+    }
+    eprintln!("[login] 本地 P-224 公钥 {} 字节", inner.public().map(|p| p.len()).unwrap_or(0));
+}
+
+/// The raw bytes, when the reply could not be read at all.
+fn dump_auth_reply(reply: &[u8]) {
+    let head = &reply[..reply.len().min(128)];
+    eprintln!(
+        "[login] auth reply could not be read: {} 字节, 前 128: {}",
+        reply.len(),
+        hex::encode(head)
+    );
+}
+
+/// Renew a saved session with `secautoauth`; no phone needed. Returns the
     /// refreshed account, which the caller must persist.
     /// Send a hand-built CGI request over the short link, with no account state
     /// needed. Handy for probing what the service does with a header field.
