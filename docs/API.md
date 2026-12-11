@@ -59,9 +59,25 @@ carries the link for a headless caller.
 | `GET /api/room?peer=…@chatroom` | `{"peer","version","members":[{"username","display"}],"member_count","owner","admins","replace_admins"}` - a live `getchatroommemberdetail`, so it costs a request |
 | `GET /api/messages?peer=…&limit=50` | local history, newest first (limit clamped to 1..1000, default 50): `{"peer","messages":[{"from","outgoing","type","text","at"}]}`. Local means what this process synced, not a server archive |
 | `POST /api/sync` | sync once, now, and answer the counts |
+| `GET /api/events` | server-sent events, so a caller can be pushed new messages instead of polling |
 
 `peer` accepts a raw `wxid_…` / `…@chatroom`, a remark, a nickname or a display
 name; `to` in the send bodies accepts the same.
+
+### `GET /api/events`
+
+`text/event-stream`. One `ready` event carries `{"ok":true,"logged_in":…}`, then
+every message the sync delivers arrives as an event named `message`:
+
+```json
+{"type":"message","peer":"…","from":"…","outgoing":false,
+ "message_type":1,"text":"…","at":1699999999}
+```
+
+`{"type":"lagged"}` means the subscriber fell behind the 512-slot buffer and
+should re-read `/api/chats`. This is a convenience on top of the polling loop, not
+a replacement: `/api/status` still reports sync health, and `GET /api/messages`
+is still the history.
 
 ## Sending
 
@@ -76,6 +92,11 @@ actually received it, so an alias can be checked.
 | `POST /api/send/video` | `path` - mp4, and `seconds` > 0 (the reported play time; the file is not transcoded) |
 | `POST /api/send/voice` | `path` - 16 kHz mono WAV, encoded to SILK, or `duration_ms` for the reported length |
 
+Any of the four media bodies (and the probe) also accepts `url` instead of `path`:
+the file is downloaded to `<state-dir>/incoming/` under a generated name, streamed
+with a hard size ceiling, handed to the same send path, and deleted afterwards
+unless `keep` is true. If both are given, `url` wins.
+
 `result` carries the receipt: `accepted`, the server's message id, and checks that
 the destination and client id came back as sent. **A send is not retried**: after
 the request is out, an error is an uncertain outcome and a resend could put a
@@ -84,7 +105,7 @@ second copy in front of the contact.
 Uploading without sending:
 
 ```
-POST /api/probe/image  {"path": "a.jpg", "to": "…"}   # to is optional
+POST /api/probe/image  {"path": "a.jpg", "to": "…"}   # to is optional; url works too
 ```
 
 This runs the whole `getcdndns` -> endpoint -> AES-128-ECB -> `/uploadv3` chain and
