@@ -171,14 +171,68 @@ fn describe(message: &wxproto::wire::AddMessage) -> String {
 // login
 // ---------------------------------------------------------------------------
 
+/// Print the QR, then poll until the phone approves. Reprints whenever the
+/// challenge expires, because a QR challenge only lives a few minutes.
 async fn console_login(client: &Client, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) -> Result<()> {
     let computer_name = "wxapi".to_string();
     let mut attempt = client
         .start_qr_login(&computer_name)
         .await
         .context("request a login QR from the WeChat login service")?;
+    show_qr(&attempt, app_qr);
 
-    let link = attempt.login_link();
+    let deadline = std::time::Instant::now() + Duration::from_secs(900);
+    let mut polls: u32 = 0;
+    loop {
+        if std::time::Instant::now() > deadline {
+            anyhow::bail!("login timed out");
+        }
+        match client.poll_login(&mut attempt).await {
+            Ok(LoginStatus::Approved) => break,
+            Ok(LoginStatus::Scanned) => std::thread::sleep(Duration::from_millis(1200)),
+            Ok(LoginStatus::Pending) => {
+                // Refresh well before the server side expires the challenge.
+                polls += 1;
+                if polls % 75 == 0 {
+                    attempt = client.start_qr_login(&computer_name).await?;
+                    show_qr(&attempt, app_qr);
+                    polls = 0;
+                }
+                std::thread::sleep(Duration::from_millis(2000));
+            }
+            Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
+                println!("二维码失效，重新获取 / QR expired, requesting a new one");
+                attempt = client.start_qr_login(&computer_name).await?;
+                show_qr(&attempt, app_qr);
+                polls = 0;
+            }
+            Err(e) => {
+                let text = e.to_string();
+                if text.contains("-2007") || text.contains("-2008") {
+                    println!("登录码已失效（{text}），重新获取 / challenge expired, retrying");
+                    match client.start_qr_login(&computer_name).await {
+                        Ok(next) => {
+                            attempt = next;
+                            show_qr(&attempt, app_qr);
+                            polls = 0;
+                        }
+                        Err(e) => eprintln!("re-request QR: {e:#}"),
+                    }
+                } else {
+                    eprintln!("poll: {e:#}");
+                }
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+        }
+    }
+    println!("已扫码，正在换取登录凭证 / approved, exchanging credentials");
+    let account = client.complete_login(&mut attempt).await?;
+    println!("登录成功: uin={} 账号={}", account.uin, account.own_username);
+    Ok(())
+}
+
+/// Render one challenge to the console and remember its PNG for `GET /api/qr`.
+fn show_qr(attempt: &wxproto::client::LoginAttempt, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) {
     match qr::console_qr(&attempt.qr_png) {
         Ok((content, art)) => {
             println!("\n== 微信扫码登录 / scan to log in ==");
@@ -189,42 +243,13 @@ async fn console_login(client: &Client, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) ->
         }
         Err(e) => println!("(cannot render the QR here: {e})"),
     }
-    println!("登录链接 / login link: {link}");
+    println!("登录链接 / login link: {}", attempt.login_link());
+    let _ = std::fs::write(app_qr_dir().join("login-qr.png"), &attempt.qr_png);
     println!(
-        "二维码 PNG 已保存 / QR png written: {}",
+        "二维码 PNG / QR png: {}",
         app_qr_dir().join("login-qr.png").display()
     );
-    let _ = std::fs::write(app_qr_dir().join("login-qr.png"), &attempt.qr_png);
     *app_qr.lock().unwrap() = Some(attempt.qr_png.clone());
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(600);
-    loop {
-        if std::time::Instant::now() > deadline {
-            anyhow::bail!("login timed out after 10 minutes");
-        }
-        match client.poll_login(&mut attempt).await {
-            Ok(LoginStatus::Approved) => break,
-            Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
-                println!("二维码失效，重新获取 / QR expired, requesting a new one");
-                attempt = client.start_qr_login(&computer_name).await?;
-                *app_qr.lock().unwrap() = Some(attempt.qr_png.clone());
-            }
-            Ok(LoginStatus::Scanned) => {
-                std::thread::sleep(Duration::from_millis(1500));
-            }
-            Ok(LoginStatus::Pending) => {
-                std::thread::sleep(Duration::from_millis(2000));
-            }
-            Err(e) => {
-                eprintln!("poll: {e}");
-                std::thread::sleep(Duration::from_millis(2500));
-            }
-        }
-    }
-    println!("已扫码，正在换取登录凭证 / approved, exchanging credentials");
-    let account = client.complete_login(&mut attempt).await?;
-    println!("登录成功: uin={} 账号={}", account.uin, account.own_username);
-    Ok(())
 }
 
 fn app_qr_dir() -> PathBuf {
@@ -250,7 +275,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
     }))
 }
 
-async fn qr_png(State(app): State<App>) -> Result<Vec<u8>, (StatusCode, String)> {
+async fn qr_png_handler(State(app): State<App>) -> Result<Vec<u8>, (StatusCode, String)> {
     app.qr_png
         .lock()
         .unwrap()
@@ -479,8 +504,23 @@ fn parse_cli() -> (PathBuf, u16) {
     (state_dir, port)
 }
 
+#[cfg(windows)]
+extern "system" {
+    fn SetConsoleOutputCP(code_page: u32) -> i32;
+}
+
+/// A Windows console defaults to a local code page, which mangles the UTF-8 the
+/// banner is written in. Switch the console itself to UTF-8.
+fn enable_utf8_console() {
+    #[cfg(windows)]
+    unsafe {
+        SetConsoleOutputCP(65001);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    enable_utf8_console();
     let (state_dir, port) = parse_cli();
     let store = AccountStore::new(&state_dir);
     let timeout = Duration::from_secs(30);
@@ -488,78 +528,55 @@ async fn main() -> Result<()> {
     let client = match store.load_account() {
         Ok(account) => {
             println!(
-                "reusing saved account {} (delete {} to log in again)",
+                "复用已保存的登录态 {} / reusing saved account (delete {} to log in again)",
                 account.own_username,
                 store.account_path().display()
             );
             Client::with_account(account, timeout)?
         }
-        Err(_) => {
-            let client = Client::new(timeout);
-            let qr_holder = Arc::new(Mutex::new(None));
-            console_login(&client, &qr_holder).await?;
-            let account = client.require_account()?;
-            store.save_account(&account)?;
-            println!("凭证已保存 / credentials saved: {}", store.account_path().display());
-            client
-        }
+        Err(_) => Client::new(timeout),
     };
 
-    let own = client.require_account()?.own_username.clone();
+    let own = client.account().map(|a| a.own_username).unwrap_or_default();
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
+    let qr_png = Arc::new(Mutex::new(None::<Vec<u8>>));
     let app = App {
         client: client.clone(),
         store: store.clone(),
         state: state.clone(),
-        qr_png: Arc::new(Mutex::new(None)),
+        qr_png: qr_png.clone(),
     };
 
-    // One gentle sync so the API has something to show, then a slow poller.
-    match client.sync_all(&state.lock().unwrap().cursor.clone(), 8).await {
-        Ok((messages, cursor)) => {
-            let mut guard = state.lock().unwrap();
-            guard.ingest(&messages);
-            guard.cursor = cursor;
-            guard.persist(&store);
-            println!("initial sync: {} messages", messages.len());
-        }
-        Err(e) => eprintln!("initial sync failed (will retry in background): {e}"),
-    }
-
-    let poller = {
+    // Serve first, log in in the background: the API is reachable while the
+    // user is still walking to their phone.
+    {
         let client = client.clone();
-        let state = state.clone();
         let store = store.clone();
+        let state = state.clone();
+        let app_qr = qr_png.clone();
         tokio::spawn(async move {
-            // Deliberately slow: the account is shared with a real client.
-            let mut interval = Duration::from_secs(10);
-            loop {
-                tokio::time::sleep(interval).await;
-                let cursor = state.lock().unwrap().cursor.clone();
-                match client.sync_all(&cursor, 8).await {
-                    Ok((messages, cursor)) => {
-                        let mut guard = state.lock().unwrap();
-                        guard.ingest(&messages);
-                        guard.cursor = cursor;
-                        guard.persist(&store);
-                        if !messages.is_empty() {
-                            println!("sync: {} new messages", messages.len());
-                        }
-                        interval = Duration::from_secs(10);
-                    }
-                    Err(e) => {
-                        eprintln!("sync: {e}");
-                        interval = Duration::from_secs(20);
-                    }
+            if client.account().is_none() {
+                if let Err(e) = console_login(&client, &app_qr).await {
+                    eprintln!("login failed: {e:#}");
+                    return;
                 }
             }
-        })
-    };
+            let account = match client.require_account() {
+                Ok(account) => account,
+                Err(_) => return,
+            };
+            if let Err(e) = store.save_account(&account) {
+                eprintln!("cannot save credentials: {e:#}");
+            }
+            *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
+            sync_loop(client, state, store).await;
+        });
+    }
 
     let router = Router::new()
         .route("/", get(|| async { "wxapi: WeChat native protocol HTTP API\n" }))
         .route("/api/status", get(status))
-        .route("/api/qr", get(qr_png))
+        .route("/api/qr", get(qr_png_handler))
         .route("/api/contacts", get(contacts))
         .route("/api/chats", get(chats))
         .route("/api/sync", post(sync))
@@ -572,12 +589,38 @@ async fn main() -> Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     println!("HTTP API: http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let serve = axum::serve(listener, router);
-    tokio::select! {
-        result = serve => result?,
-        _ = poller => {}
-    }
+    axum::serve(listener, router).await?;
     Ok(())
+}
+
+/// One gentle sync, then a deliberately slow poller: the account is shared with
+/// the official client, so we should not hammer the server.
+async fn sync_loop(client: Client, state: Arc<Mutex<LocalState>>, store: AccountStore) {
+    let mut interval = Duration::from_secs(8);
+    let mut first = true;
+    loop {
+        let cursor = state.lock().unwrap().cursor.clone();
+        match client.sync_all(&cursor, 8).await {
+            Ok((messages, cursor)) => {
+                let count = messages.len();
+                let mut guard = state.lock().unwrap();
+                guard.ingest(&messages);
+                guard.cursor = cursor;
+                guard.persist(&store);
+                drop(guard);
+                if first || count > 0 {
+                    println!("sync: {} new messages", count);
+                }
+                first = false;
+                interval = Duration::from_secs(8);
+            }
+            Err(e) => {
+                eprintln!("sync: {e:#}");
+                interval = Duration::from_secs(20);
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// Silence unused warnings for helpers kept for the media endpoints.
