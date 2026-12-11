@@ -1,5 +1,11 @@
 # WeChat 4.x native (`micromsg` + MMTLS) — session / login / sync / contact slice
 
+
+> **On the numbers below.** They are the reference implementation's table. The
+> installed client ships its own, which disagrees on every call it lists, and routing
+> is by path - so neither is wrong and both work. Read
+> [../CGI-NUMBERS.md](../CGI-NUMBERS.md) before "fixing" one of these to match, and
+> `scripts/cgi-table.ps1` will print the client's table beside ours.
 Byte-exact reimplementation spec. Field numbers are normative. Anything marked
 **FLAG** is ambiguous, unverified against the installed client, or version-gated.
 

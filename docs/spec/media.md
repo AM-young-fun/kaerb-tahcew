@@ -1,5 +1,11 @@
 # WeChat 4.x native media slice — byte-exact reimplementation spec
 
+
+> **On the numbers below.** They are the reference implementation's table. The
+> installed client ships its own, which disagrees on every call it lists, and routing
+> is by path - so neither is wrong and both work. Read
+> [../CGI-NUMBERS.md](../CGI-NUMBERS.md) before "fixing" one of these to match, and
+> `scripts/cgi-table.ps1` will print the client's table beside ours.
 Scope: the `micromsg` + `MMTLS` native slice that (a) uploads media to the WeChat CDN and
 (b) submits the resulting message metadata, for **send image**, **send video**,
 **send voice note (SILK)** and **send generic file**, to a single contact and to a
