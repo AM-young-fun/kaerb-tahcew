@@ -611,9 +611,20 @@ pub fn decode_heartbeat(input: &[u8]) -> Result<Heartbeat> {
     let f = p::decode(input)?;
     let code = p::base_code(&f)?;
     ensure!(code == 0, "heartbeat returned {code}");
+    // Both hints are advisory; an absent one is not a failure.
     Ok(Heartbeat {
-        next_interval: u32::try_from(p::scalar(&f, 2)?)?,
-        selector: u32::try_from(p::scalar(&f, 3)?)?,
+        next_interval: p::optional(&f, 2)?
+            .and_then(|v| match v {
+                p::Value::Varint(value) => Some(*value as u32),
+                _ => None,
+            })
+            .unwrap_or(0),
+        selector: p::optional(&f, 3)?
+            .and_then(|v| match v {
+                p::Value::Varint(value) => Some(*value as u32),
+                _ => None,
+            })
+            .unwrap_or(0),
     })
 }
 

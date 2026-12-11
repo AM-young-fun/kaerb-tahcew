@@ -1407,6 +1407,17 @@ pub async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: 
         }
         Err(e) => eprintln!("同步自检失败 / sync: {e:#}"),
     }
+    // A heartbeat carries the sync cursor and asks the service how often it
+    // wants to hear from us. Read-only: it sends no messages.
+    let cursor = state.lock().unwrap().cursor.clone();
+    match client.heartbeat(&cursor).await {
+        Ok(hint) => println!(
+            "心跳自检 / heartbeat ok: 服务端建议间隔 {}s, selector {}（我们目前每 8s 同步一次）",
+            hint.next_interval, hint.selector
+        ),
+        Err(e) => eprintln!("心跳自检失败 / heartbeat failed: {e:#}"),
+    }
+
     media_self_check(client).await;
     println!("-- 自检结束 / self check done --");
 }

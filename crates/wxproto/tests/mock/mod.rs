@@ -67,6 +67,7 @@ pub struct State {
     pub sent_images: usize,
     pub sent_voices: usize,
     pub sent_videos: usize,
+    pub heartbeats: usize,
 }
 
 pub struct Mock {
@@ -590,6 +591,14 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 851 => init_contact_reply()?,
                 182 => contact_reply(&body)?,
                 8674 => contact_sync_reply()?,
+                518 => {
+                    mock.state.lock().unwrap().heartbeats += 1;
+                    p::message(&[
+                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+                        p::uint(2, 240),
+                        p::uint(3, 7),
+                    ])?
+                }
                 551 => room_reply(&body)?,
                 379 => cdn_reply(mock)?,
                 110 => {

@@ -207,6 +207,11 @@ async fn handlers_work_against_the_mock() -> Result<()> {
         before,
         "the self check sends nothing"
     );
+    assert_eq!(
+        mock.state.lock().unwrap().heartbeats,
+        1,
+        "the self check heartbeats once, carrying the cursor"
+    );
 
     // the CDN half, which must actually reach the CDN carrier
     let uploads = mock.state.lock().unwrap().cdn_uploads;
