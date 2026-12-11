@@ -156,20 +156,53 @@ impl LocalState {
             .unwrap_or_else(|| peer.to_string())
     }
 
-    /// Resolve a user-supplied target: identity, remark, nickname or alias.
+    /// Every contact matching `target`, best match first.
+    ///
+    /// A display name rarely matches byte-for-byte: the remark may live on one
+    /// side and the nickname on the other, the case may differ, or the name may
+    /// carry padding. So: exact username, then exact remark/nickname ignoring
+    /// case and surrounding space, then a substring match anywhere.
+    fn resolve_matches(&self, target: &str) -> Vec<&StoredContact> {
+        let wanted = target.trim();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let lower = wanted.to_lowercase();
+        let equals = |value: Option<&str>| {
+            value
+                .map(|v| v.trim().to_lowercase() == lower)
+                .unwrap_or(false)
+        };
+        let holds = |value: &str| value.to_lowercase().contains(&lower);
+
+        let mut ranked: Vec<&StoredContact> = Vec::new();
+        for contact in &self.contacts {
+            if contact.username == wanted {
+                push_unique(&mut ranked, contact);
+            }
+        }
+        for contact in &self.contacts {
+            if equals(contact.remark.as_deref()) || equals(contact.nickname.as_deref()) {
+                push_unique(&mut ranked, contact);
+            }
+        }
+        for contact in &self.contacts {
+            if contact.remark.as_deref().map(holds).unwrap_or(false)
+                || contact.nickname.as_deref().map(holds).unwrap_or(false)
+                || holds(contact.display())
+                || holds(&contact.username)
+            {
+                push_unique(&mut ranked, contact);
+            }
+        }
+        ranked
+    }
+
+    /// Best single match, or `None`.
     fn resolve(&self, target: &str) -> Option<String> {
-        if target.contains('@') && self.contacts.iter().any(|c| c.username == target) {
-            return Some(target.to_string());
-        }
-        if self.contacts.iter().any(|c| c.username == target) {
-            return Some(target.to_string());
-        }
-        self.contacts
-            .iter()
-            .find(|c| {
-                c.remark.as_deref() == Some(target) || c.nickname.as_deref() == Some(target)
-            })
-            .map(|c| c.username.clone())
+        self.resolve_matches(target)
+            .first()
+            .map(|contact| contact.username.clone())
     }
 }
 
@@ -913,6 +946,13 @@ fn resolve(app: &App, target: &str) -> Result<String, (StatusCode, String)> {
     })
 }
 
+/// Append `contact` unless a contact with the same identity is already ranked.
+fn push_unique<'a>(ranked: &mut Vec<&'a StoredContact>, contact: &'a StoredContact) {
+    if !ranked.iter().any(|c| c.username == contact.username) {
+        ranked.push(contact);
+    }
+}
+
 fn err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::BAD_GATEWAY, e.to_string())
 }
@@ -1167,15 +1207,32 @@ async fn verify(
     println!("\n===== 自动验收 / automated verification =====");
     self_check(client, state, store).await;
 
-    let target = { state.lock().unwrap().resolve(contact) };
-    let Some(target) = target else {
+    let candidates: Vec<(String, String)> = {
+        let guard = state.lock().unwrap();
+        guard
+            .resolve_matches(contact)
+            .iter()
+            .map(|c| (c.display().to_string(), c.username.clone()))
+            .collect()
+    };
+    let Some((display, target)) = candidates.first().cloned() else {
         println!(
             "!! 通讯录里没找到 {:?}，先不发消息 / no contact matched, sending nothing",
             contact
         );
         return;
     };
-    println!("目标联系人 / target: {} ({})", contact, target);
+    if candidates.len() > 1 {
+        println!(
+            "注意：{:?} 匹配到 {} 个，取第一个 / ambiguous, taking the first",
+            contact,
+            candidates.len()
+        );
+        for (display, username) in candidates.iter().take(5) {
+            println!("    候选: {display} ({username})");
+        }
+    }
+    println!("目标联系人 / target: {} ({})", display, target);
 
     let text = format!("[wxapi] 原生协议客户端已连通 ({})", wire_time());
     match client.send_text(&target, &text).await {
@@ -1247,3 +1304,55 @@ async fn sync_loop(client: Client, state: Arc<Mutex<LocalState>>, store: Account
 /// Kept for symmetry with the router; silences an unused-import lint.
 #[allow(dead_code)]
 fn _unused(_: HashMap<String, String>) {}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    fn local(entries: &[(&str, Option<&str>, Option<&str>)]) -> LocalState {
+        LocalState {
+            cursor: Vec::new(),
+            own_username: "me".into(),
+            contacts: entries
+                .iter()
+                .map(|(username, nickname, remark)| StoredContact {
+                    username: (*username).to_string(),
+                    nickname: nickname.map(str::to_string),
+                    remark: remark.map(str::to_string),
+                    is_group: false,
+                })
+                .collect(),
+            chats: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_prefers_exact_then_tolerant() {
+        let state = local(&[
+            ("wxid_a", Some("张三"), Some("备注A")),
+            ("wxid_b", Some("张三 (工作)"), None),
+            ("wxid_c", None, Some("  张三 ")),
+        ]);
+        // an exact username wins outright
+        assert_eq!(state.resolve("wxid_a").as_deref(), Some("wxid_a"));
+        // a padded or decorated name still resolves, and nothing is lost
+        let matches = state.resolve_matches("张三");
+        assert!(matches.len() >= 2, "expected several candidates");
+        assert!(matches.iter().any(|c| c.username == "wxid_b"));
+        // substring on the nickname
+        assert_eq!(
+            state.resolve_matches("工作").first().map(|c| &c.username),
+            Some(&"wxid_b".to_string())
+        );
+        // no duplicates even though several tiers can hit the same contact
+        let names: Vec<&String> = matches.iter().map(|c| &c.username).collect();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len());
+        // and nothing at all
+        assert!(state.resolve_matches("不存在的人").is_empty());
+        assert!(state.resolve_matches("   ").is_empty());
+    }
+}
