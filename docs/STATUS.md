@@ -2,7 +2,7 @@
 
 **Last full verification: 2026-12-11 01:18**, on this commit. 81 tests pass
 (summed from the suites' own `test result: ok. N passed` lines), the plugin is
-clean, the rehearsal is 20 of 20 against a real release binary, the three live
+clean, the rehearsal is 21 of 21 against a real release binary, the three live
 probes still behave as their claims say, and `wxapid` was smoke-tested with its
 auth boundary checked route by route. Nothing below is a claim older than that
 unless it says so.
@@ -301,7 +301,7 @@ credential exchange, the read-only self check, all four sends with their receipt
 and the round trip. It needs no phone and spends no real challenge, so the
 walkthrough can be proven at any time.
 
-The twenty checks: challenge, approval, credential exchange (the mock refuses
+The twenty-one checks: challenge, approval, credential exchange (the mock refuses
 the second call, so the in-place retry is what saves it), the read-only self check,
 four sends by path, one send by url from a local HTTP source, a group text and its
 roster, the round trip, a restart that keeps the same challenge, a restart that

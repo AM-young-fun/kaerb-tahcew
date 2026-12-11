@@ -32,7 +32,7 @@ finally confirming the conversation carries them. Nothing else is touched, so no
 group is reached by surprise; `/api/status` shows how far the phone got.
 
 Nothing needs a phone to be *proved*, either: `scripts\rehearse.ps1` drives a real
-release binary against the offline mock and checks twenty steps - a challenge,
+release binary against the offline mock and checks twenty-one steps - a challenge,
 an approval, the credential exchange, the read-only self check, four sends by path
 and one by url, a group text and its roster, the round trip, four process starts
 (one killed mid-challenge, one reusing the session, one renewing after a refusal
@@ -189,7 +189,7 @@ database (its boundary and session lifecycle, no phone).
 
 scripts\rehearse.ps1 runs the whole walkthrough against the offline mock, with no
 phone and no real challenge: it binds the mock on 127.0.0.1:80/:443, points the
-binary at it, and checks twenty steps, including four process starts and the event stream.
+binary at it, and checks twenty-one steps, including four process starts and the event stream.
 
 `scripts\run.ps1 -TextOnly` sends only the text, for a first calmer pass. Running it again replaces
 an instance that is already on the port; `-KeepExisting` keeps it instead, which is
