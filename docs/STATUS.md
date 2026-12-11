@@ -1,7 +1,7 @@
 # Status — what is done, what is proven, what is not
 
 
-**Last full verification: 2026-12-11 02:20**, on this commit. 81 tests pass
+**Last full verification: 2026-12-11 06:50**, on this commit. 81 tests pass
 (summed from the suites' own `test result: ok. N passed` lines), clippy is clean,
 the `wxapi` rehearsal is 21 of 21 against a real release binary, the `wxapid`
 smoke is 19 of 19 on a scratch database, the three live probes still behave
@@ -191,6 +191,22 @@ empty.
 [docs/API.md](API.md) documents every path, body, answer and error code, taken
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
+
+## Groups on the live account
+
+`GET /api/groups` answered `[]` while a group chat sat in the chat list. The reason is
+not a decode bug: `contactsync` is rejected with `-2` on this account, the fallback
+`initcontact` returns exactly four identities, and this account really does have four
+contacts - the room simply is not one of them. A group the account is in is not
+guaranteed to be in the address book.
+
+`refresh_contacts` now folds the `@chatroom` peers seen in the chat list into the
+address book, so `/api/groups` lists them and a send can resolve a room by name. Live
+afterwards, read-only: one group, `member_count` 5, owner present, five members listed
+by `GET /api/room`.
+
+Sending to that group has **not** been done: it is the one step the brief asked to
+defer until the rest worked, and it is visible to everyone in the room.
 
 ## The size limits, audited against the spec's table
 
