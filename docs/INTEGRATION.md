@@ -11,6 +11,14 @@
 
 ## 1. 部署
 
+镜像已经在 GitHub 上构建并发布（每次推 `main` 自动更新），可以直接拉：
+
+```bash
+docker pull ghcr.io/am-young-fun/kaerb-tahcew:latest       # 也提供 0.1.0 / sha-<commit>
+```
+
+或者自己构建：
+
 ```bash
 docker build -t wxapid .          # 或者在仓库根目录
 docker run -d --name wxapid \

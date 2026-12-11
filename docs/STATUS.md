@@ -275,7 +275,22 @@ The smoke covers the list route too, which nothing had exercised - and my first
 assertion for it was wrong (the route answers `{"sessions":[…]}` rather than a bare
 array), which is the kind of thing only running it tells you.
 
-### The image: reviewed, not yet built
+### The image: built and published by CI
+
+Docker's engine answers 500 on every endpoint here, so the build could not be run
+locally. It does not need to be: the workflow in `.github/workflows/container.yml`
+builds the same Dockerfile on every push to `main` and publishes it, and the first
+three runs are green - login to ghcr succeeded with the workflow's own token (no
+secret), the image built, and the tags are live:
+
+    ghcr.io/am-young-fun/kaerb-tahcew:latest      also 0.1.0, 0.1, sha-<commit>
+
+The `latest` manifest is a multi-arch index carrying `linux/amd64`. So the Dockerfile
+is no longer "reviewed by eye": something has really built it.
+
+The workflow started in `ci/` because the pushing token lacked the `workflow` scope;
+this session's token has it, which is how the file moved under `.github/workflows`
+at last.
 
 Docker is installed here but its engine answers 500 on every endpoint and API
 version (`dockerDesktopLinuxEngine` and `docker_engine`), and `wsl` reports it needs
