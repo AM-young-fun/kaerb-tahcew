@@ -145,3 +145,9 @@ contact list, so /api/groups and sending to a room by name do not depend on the
 address book containing the group. The paging guard is the documented one: stop
 when the reply says no more, when the cursor does not move, or when it comes back
 empty.
+
+## The HTTP surface
+
+[docs/API.md](API.md) documents every path, body, answer and error code, taken
+from the handlers: the login and status calls, the read calls, the four sends and
+the CDN probe, plus what each field means.
