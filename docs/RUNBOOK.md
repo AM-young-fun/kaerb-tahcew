@@ -48,6 +48,7 @@ Then the post-login block, which sends nothing until the end:
     目标联系人 / target: 测试联系人 (wxid_...)
     文本已发送并确认 / text accepted: id=... dest_ok=true client_id_ok=true
     图片已发送并确认 / image accepted: id=...
+    视频已发送并确认 / video accepted: id=... (取自 ...)
     语音已发送并确认 / voice accepted: id=...
 
 If you see the last line, the whole chain works: contacts, sync, CDN upload, and
