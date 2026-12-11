@@ -188,7 +188,9 @@ scripts\rehearse.ps1 runs the whole walkthrough against the offline mock, with n
 phone and no real challenge: it binds the mock on 127.0.0.1:80/:443, points the
 binary at it, and checks twenty steps, including four process starts and the event stream.
 
-scripts\run.ps1 -h-style options are in the file header. On Linux the scripts
+`scripts\run.ps1 -TextOnly` sends only the text, for a first calmer pass.
+
+The scripts\run.ps1 -h-style options are in the file header. On Linux the scripts
 are unnecessary.
 
 ## Build

@@ -6,6 +6,7 @@
 #   scripts\run.ps1 -Contact Somebody  a different first-contact test target
 #   scripts\run.ps1 -NoBuild           reuse the existing binary
 #   scripts\run.ps1 -NoVerify          only the read-only self check
+#   scripts\run.ps1 -TextOnly          scan and send one text, no image/video/voice
 #   scripts\run.ps1 -DeviceName MY-PC -DeviceType 'Windows 10'
 #                                      what the phone lists this login as
 #
@@ -22,7 +23,9 @@ param(
     [string] $DeviceType,
     [string] $Media,
     [switch] $NoBuild,
-    [switch] $NoVerify
+    [switch] $NoVerify,
+    # only the text: the media sends stay for a second, calmer pass
+    [switch] $TextOnly
 )
 
 $ErrorActionPreference = 'Continue'
@@ -41,6 +44,7 @@ $serverArgs = @('--state-dir', $StateDir, '--port', $Port)
 if (-not $NoVerify) {
     $serverArgs += @('--verify', '--contact', $Contact)
 }
+if ($TextOnly) { $serverArgs += @('--text-only') }
 if ($Media) { $serverArgs += @('--media', $Media) }
 if ($DeviceName) { $serverArgs += @('--device-name', $DeviceName) }
 if ($DeviceType) { $serverArgs += @('--device-type', $DeviceType) }
