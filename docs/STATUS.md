@@ -263,6 +263,20 @@ answered with a small number, so no rehearsal could have caught it. The whole vo
 path is `u64` now, and the mock answers with `8275660292518663123` so it stays
 covered.
 
+**Every video arrived with a black preview.** `send_video` built its thumbnail with
+`image::load_from_memory`, an image decoder that can never parse an MP4, so the call
+always failed and a silent fallback uploaded a 320x240 **black** JPEG as the bubble's
+preview. The first live video therefore looked black on the recipient's phone - and
+would have on every video after it. `send_video` now takes an optional JPEG thumbnail
+(`POST /api/send/video` carries it as `thumb`), the fallback warns instead of
+pretending, and a live video with a real thumbnail was accepted afterwards (id
+`2621724552102930803`).
+
+Worth stating plainly because it is a design lesson: the walkthrough also used to take
+its test video from the user's own WeChat cache ("the smallest mp4 found"). That meant a
+real clip out of their chat history was uploaded and sent as though it were a fixture.
+The sample is now named explicitly with `--video`, and the step is skipped otherwise.
+
 **The carrier sometimes closes without answering.** Twice during the live run a
 request came back as zero bytes (logged as `empty reply`, once from
 `sgshort.wechat.com`), which the client reported as `shortlink response has no header
