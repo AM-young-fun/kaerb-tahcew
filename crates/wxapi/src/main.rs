@@ -173,10 +173,48 @@ fn describe(message: &wxproto::wire::AddMessage) -> String {
 // login
 // ---------------------------------------------------------------------------
 
+/// Get an account the cheapest way that works:
+///
+/// 1. a saved `AccountState`;
+/// 2. a persisted *approved* attempt, whose credential exchange can be retried
+///    after a restart without another phone scan;
+/// 3. a fresh QR challenge.
+async fn ensure_login(
+    client: &Client,
+    store: &AccountStore,
+    app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
+    link_holder: &Arc<Mutex<Option<String>>>,
+) -> Result<()> {
+    if client.account().is_some() {
+        return Ok(());
+    }
+    if let Some(pending) = store.load_pending() {
+        println!("发现上次已确认但未换凭证的登录 / retrying a previously approved login");
+        if let Err(e) = client.set_hosts(&pending.long_host, &pending.short_host) {
+            eprintln!("pending hosts: {e:#}");
+        }
+        if let Ok(mut attempt) = pending.attempt() {
+            match client.complete_login(&mut attempt).await {
+                Ok(account) => {
+                    store.clear_pending();
+                    println!("登录成功: uin={} 账号={}", account.uin, account.own_username);
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("上次的登录已失效，重新扫码 / pending login failed: {e:#}");
+                    store.clear_pending();
+                }
+            }
+        }
+    }
+    run_qr_login(client, store, app_qr, link_holder).await
+}
+
 /// Print the QR, then poll until the phone approves. Reprints whenever the
 /// challenge expires, because a QR challenge only lives a few minutes.
-async fn console_login(
+async fn run_qr_login(
     client: &Client,
+    store: &AccountStore,
     app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
     link_holder: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
@@ -193,15 +231,20 @@ async fn console_login(
     // replacing it.
     let refresh_every = Duration::from_secs(110);
     let mut refreshed_at = std::time::Instant::now();
-    loop {
+    // A replaced challenge stays scannable on the phone for a while, so keep
+    // polling it: otherwise a scan that lands on the previous QR is lost.
+    let mut previous: Option<wxproto::LoginAttempt> = None;
+    let mut attempt = loop {
         if std::time::Instant::now() > deadline {
             anyhow::bail!("login timed out");
         }
-        if refreshed_at.elapsed() > refresh_every {
+        if refreshed_at.elapsed() > refresh_every
+            && !matches!(attempt.status(), LoginStatus::Scanned)
+        {
             match client.start_qr_login(&computer_name).await {
                 Ok(next) => {
                     println!("登录码到期，已换新 / challenge replaced");
-                    attempt = next;
+                    previous = Some(std::mem::replace(&mut attempt, next));
                     show_qr(&attempt, app_qr, link_holder);
                 }
                 Err(e) => eprintln!("re-request QR: {e:#}"),
@@ -209,7 +252,7 @@ async fn console_login(
             refreshed_at = std::time::Instant::now();
         }
         match client.poll_login(&mut attempt).await {
-            Ok(LoginStatus::Approved) => break,
+            Ok(LoginStatus::Approved) => break attempt,
             Ok(LoginStatus::Scanned) => std::thread::sleep(Duration::from_millis(1200)),
             Ok(LoginStatus::Pending) => std::thread::sleep(Duration::from_millis(2000)),
             Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
@@ -236,9 +279,35 @@ async fn console_login(
                 std::thread::sleep(Duration::from_millis(2500));
             }
         }
+        // A scan may have landed on the challenge we just replaced.
+        if let Some(old) = previous.as_mut() {
+            match client.poll_login(old).await {
+                Ok(LoginStatus::Approved) => {
+                    println!("上一张二维码被扫码并确认 / previous challenge approved");
+                    break previous.take().unwrap();
+                }
+                Ok(LoginStatus::Rejected | LoginStatus::Expired) => previous = None,
+                Ok(_) => {}
+                Err(e) => {
+                    let text = e.to_string();
+                    if text.contains("-2007") || text.contains("-2008") {
+                        previous = None;
+                    }
+                }
+            }
+        }
+    };
+
+    // Record the approval *before* the exchange: a crash, or a first attempt
+    // rejected by a 301, then costs a retry rather than a new scan.
+    if let Some(pending) = wxproto::PendingAuth::capture(&attempt, client.hosts()) {
+        if let Err(e) = store.save_pending(&pending) {
+            eprintln!("cannot persist the pending login: {e:#}");
+        }
     }
     println!("已扫码，正在换取登录凭证 / approved, exchanging credentials");
     let account = client.complete_login(&mut attempt).await?;
+    store.clear_pending();
     println!("登录成功: uin={} 账号={}", account.uin, account.own_username);
     Ok(())
 }
@@ -598,11 +667,9 @@ async fn main() -> Result<()> {
         let app_qr = qr_png.clone();
         let app_link = login_link.clone();
         tokio::spawn(async move {
-            if client.account().is_none() {
-                if let Err(e) = console_login(&client, &app_qr, &app_link).await {
-                    eprintln!("login failed: {e:#}");
-                    return;
-                }
+            if let Err(e) = ensure_login(&client, &store, &app_qr, &app_link).await {
+                eprintln!("login failed: {e:#}");
+                return;
             }
             let account = match client.require_account() {
                 Ok(account) => account,

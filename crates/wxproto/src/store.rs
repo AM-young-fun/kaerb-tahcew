@@ -57,6 +57,28 @@ impl AccountStore {
         Ok(state)
     }
 
+    pub fn pending_auth_path(&self) -> PathBuf {
+        self.root.join("pending-auth.json")
+    }
+
+    /// Persist a phone-approved login whose credential exchange has not
+    /// succeeded yet, so a retry costs no new scan.
+    pub fn save_pending(&self, pending: &crate::client::PendingAuth) -> Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        let tmp = self.pending_auth_path().with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(pending)?)?;
+        std::fs::rename(&tmp, self.pending_auth_path())?;
+        Ok(())
+    }
+
+    pub fn load_pending(&self) -> Option<crate::client::PendingAuth> {
+        serde_json::from_slice(&std::fs::read(self.pending_auth_path()).ok()?).ok()
+    }
+
+    pub fn clear_pending(&self) {
+        let _ = std::fs::remove_file(self.pending_auth_path());
+    }
+
     pub fn has_account(&self) -> bool {
         self.account_path().is_file()
     }
