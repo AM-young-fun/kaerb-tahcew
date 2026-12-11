@@ -919,8 +919,12 @@ async fn hydrate_contacts(client: &Client) -> anyhow::Result<Vec<StoredContact>>
         Err(e) => eprintln!("contactsync 失败（{e:#}），回退到 initcontact 遍历"),
     }
     let identities = client.contact_identities(64).await?;
-    let mut contacts = Vec::new();
     let total = identities.len();
+    let debug = std::env::var_os("WXPROTO_DEBUG_CONTACT").is_some();
+    if debug {
+        eprintln!("initcontact: {total} identities");
+    }
+    let mut contacts = Vec::new();
     for (index, chunk) in identities.chunks(2).enumerate() {
         if index > 0 {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -929,8 +933,13 @@ async fn hydrate_contacts(client: &Client) -> anyhow::Result<Vec<StoredContact>>
             println!("  通讯录 {}/{} …", index * 2, total);
         }
         match client.lookup_contacts(chunk).await {
-            Ok(records) => contacts.extend(records.into_iter().map(to_stored)),
-            Err(e) => eprintln!("lookup: {e}"),
+            Ok(records) => {
+                if debug {
+                    eprintln!("lookup {index}: asked {} got {}", chunk.len(), records.len());
+                }
+                contacts.extend(records.into_iter().map(to_stored));
+            }
+            Err(e) => eprintln!("lookup {index}: {e:#}"),
         }
     }
     Ok(contacts)
@@ -963,7 +972,28 @@ async fn with_catalog(client: &Client, contacts: Vec<wxproto::wire::Contact>) ->
 }
 
 async fn refresh_contacts(app: &App) -> Result<(), (StatusCode, String)> {
-    let contacts = hydrate_contacts(&app.client).await.map_err(err)?;
+    let mut contacts = hydrate_contacts(&app.client).await.map_err(err)?;
+
+    // A group the account is in is not guaranteed to be in the address book - this
+    // account's `initcontact` returns four contacts and none of them is the room it
+    // is actually chatting in. The chat list knows those rooms, so fold them in;
+    // otherwise `/api/groups` is empty and sending to a room by name cannot resolve.
+    {
+        let state = app.state.lock().unwrap();
+        let known: std::collections::HashSet<String> =
+            contacts.iter().map(|c| c.username.clone()).collect();
+        for chat in &state.chats {
+            if chat.is_group && !known.contains(&chat.peer) {
+                contacts.push(wxproto::media::StoredContact {
+                    username: chat.peer.clone(),
+                    nickname: Some(chat.display.clone()),
+                    remark: None,
+                    is_group: true,
+                });
+            }
+        }
+    }
+
     let mut state = app.state.lock().unwrap();
     state.contacts = contacts;
     state.persist(&app.store);

@@ -286,7 +286,10 @@ frames, and renders black. `scripts/inspect_mp4.py` now answers the question in 
 the cached file reads "looks like a stub", a complete clip reads "looks like real video".
 
 So video messages work when the file is a real video: a neutral 593 KB system clip (531 KB
-of `mdat`, 35 start codes) was accepted as id `6092209095383629607`. The image sending on
+of `mdat`, 35 start codes) was accepted as id `6092209095383629607`. The recipient
+confirmed it **plays normally**, which closes the video capability for real: the same
+upload, encryption and descriptor path as the image, with a file that actually has
+frames in it. The image sending on
 the same upload and encryption path had already proved that path is sound.
 
 **The carrier sometimes closes without answering.** Twice during the live run a
