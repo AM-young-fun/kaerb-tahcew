@@ -1,7 +1,7 @@
 # Status — what is done, what is proven, what is not
 
 
-**Last full verification: 2026-12-11 02:07**, on this commit. 81 tests pass
+**Last full verification: 2026-12-11 02:20**, on this commit. 81 tests pass
 (summed from the suites' own `test result: ok. N passed` lines), clippy is clean,
 the `wxapi` rehearsal is 21 of 21 against a real release binary, the `wxapid`
 smoke is 19 of 19 on a scratch database, the three live probes still behave
@@ -285,8 +285,11 @@ secret), the image built, and the tags are live:
 
     ghcr.io/am-young-fun/kaerb-tahcew:latest      also 0.1.0, 0.1, sha-<commit>
 
-The `latest` manifest is a multi-arch index carrying `linux/amd64`. So the Dockerfile
-is no longer "reviewed by eye": something has really built it.
+The `latest` manifest is a multi-arch index carrying `linux/amd64`. Every run so far
+is green, **including the one triggered by the `v0.1.0` tag**, and the cache brings a
+warm build down to about a minute. So the Dockerfile is no longer "reviewed by eye":
+something has really built it, repeatedly, and the tag a release points at has an
+image of its own.
 
 The workflow started in `ci/` because the pushing token lacked the `workflow` scope;
 this session's token has it, which is how the file moved under `.github/workflows`
