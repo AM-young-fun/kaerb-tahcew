@@ -53,10 +53,26 @@ jobs:
         with:
           context: .
           push: true
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # Building it is not running it. Start the image this job just produced (load:
+      # true puts it in the runner's daemon rather than only in the registry), ask
+      # /healthz, and stop. The service refuses a non-loopback bind without a key.
+      - name: the image starts and answers
+        run: |
+          docker run -d --name smoke -p 8080:8080 -e WXAPI_API_KEY=smoke ghcr.io/am-young-fun/kaerb-tahcew:latest
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8080/healthz; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs smoke || true
+          docker rm -f smoke >/dev/null
+          test "$ok" = "1"
+          echo "the image answered /healthz"
+
 
 # This started in ci/ because the pushing token lacked the `workflow` scope; it has
 # since been moved here and is live, so a push to main publishes an image.
