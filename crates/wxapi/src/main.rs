@@ -336,6 +336,8 @@ async fn run_qr_login(
     const RING_POLL_EVERY: Duration = Duration::from_secs(3);
     const CURRENT_POLL_EVERY: Duration = Duration::from_millis(3000);
     let mut ring: Vec<wxproto::LoginAttempt> = Vec::new();
+    // Only used to make the log narrate a scan; nothing depends on it.
+    let mut last_status: Option<LoginStatus> = None;
     let mut ring_cursor = 0usize;
     let mut ring_polled_at = std::time::Instant::now();
     let mut attempt = loop {
@@ -348,6 +350,7 @@ async fn run_qr_login(
             match client.start_qr_login(&computer_name).await {
                 Ok(next) => {
                     println!("登录码到期，已换新 / challenge replaced");
+                    last_status = None;
                     if let Err(e) = store.save_qr(&wxproto::PendingQr::capture(&next, wire_time()))
                     {
                         eprintln!("cannot persist the challenge: {e:#}");
@@ -363,11 +366,27 @@ async fn run_qr_login(
             refreshed_at = std::time::Instant::now();
         }
         match client.poll_login(&mut attempt).await {
-            Ok(LoginStatus::Approved) => break attempt,
-            Ok(LoginStatus::Scanned) => std::thread::sleep(Duration::from_millis(1200)),
-            Ok(LoginStatus::Pending) => std::thread::sleep(CURRENT_POLL_EVERY),
+            Ok(LoginStatus::Approved) => {
+                println!("手机已确认授权 / approved on the phone");
+                break attempt;
+            }
+            Ok(LoginStatus::Scanned) => {
+                if last_status != Some(LoginStatus::Scanned) {
+                    println!("已扫码，请在手机上点确认 / scanned, confirm on the phone");
+                    last_status = Some(LoginStatus::Scanned);
+                }
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            Ok(LoginStatus::Pending) => {
+                if last_status == Some(LoginStatus::Scanned) {
+                    println!("回到未扫码状态（换码了）/ back to pending");
+                    last_status = Some(LoginStatus::Pending);
+                }
+                std::thread::sleep(CURRENT_POLL_EVERY);
+            }
             Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
                 println!("二维码失效，重新获取 / QR expired, requesting a new one");
+                last_status = None;
                 attempt = client.start_qr_login(&computer_name).await?;
                 if let Err(e) = store.save_qr(&wxproto::PendingQr::capture(&attempt, wire_time())) {
                     eprintln!("cannot persist the challenge: {e:#}");
