@@ -48,6 +48,7 @@ $bodies = @{
     "clippy"                         = { cargo clippy --release --all-targets 2>&1 | Select-String "^warning:|^error:" | Measure-Object -Line }
     "rehearsal (wxapi, offline)"     = { powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "rehearse.ps1") -NoBuild 2>&1 | Select-String "FAIL|full walkthrough|some steps" }
     "smoke (wxapid, offline)"        = { powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "wxapid-smoke.ps1") -NoBuild 2>&1 | Select-String "FAIL|all checks|failed" }
+    "docs match the code"            = { powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "check-docs.ps1") 2>&1 | Select-String "FAIL|docs match" }
     "live probe: prelogin"           = { cargo run --quiet --example prelogin_probe 2>&1 | Select-String "MATCH|panicked" }
     "live probe: cgi routing"        = { cargo run --quiet --example cgi_dispatch_probe 2>&1 | Select-String "challenge|panicked" }
     "live probe: authed"             = { cargo run --quiet --example login_probe 2>&1 | Select-String "code=|panicked" }
