@@ -68,6 +68,24 @@ impl AccountStore {
 
     /// The installation device, kept outside the account so it is stable before
     /// any login - the client's own identity is meant to persist.
+    /// The sync cursor alone, so a process that runs for days does not rewrite
+    /// the whole state (messages, contacts, chats) on every sync.
+    pub fn cursor_path(&self) -> PathBuf {
+        self.root.join("cursor.json")
+    }
+
+    pub fn save_cursor(&self, cursor: &[u8]) -> Result<()> {
+        self.ensure_root()?;
+        let tmp = self.cursor_path().with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(cursor)?)?;
+        std::fs::rename(&tmp, self.cursor_path())?;
+        Ok(())
+    }
+
+    pub fn load_cursor(&self) -> Option<Vec<u8>> {
+        serde_json::from_slice(&std::fs::read(self.cursor_path()).ok()?).ok()
+    }
+
     pub fn device_path(&self) -> PathBuf {
         self.root.join("device.json")
     }
@@ -155,5 +173,22 @@ impl AccountStore {
         let mut state = self.load_state().unwrap_or_default();
         state.own_username = own_username.to_string();
         state
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_round_trips_and_is_separate_from_the_state() {
+        let root = std::env::temp_dir().join("wxproto-cursor-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let store = AccountStore::new(&root);
+        assert!(store.load_cursor().is_none(), "fresh dir");
+        store.save_cursor(&[9, 8, 7]).unwrap();
+        assert_eq!(store.load_cursor().unwrap(), vec![9, 8, 7]);
+        assert!(store.cursor_path().exists());
     }
 }

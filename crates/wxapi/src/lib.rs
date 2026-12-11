@@ -83,12 +83,25 @@ pub struct LocalState {
 impl LocalState {
     fn load(store: &AccountStore, own: &str) -> Self {
         let saved = store.load_or_default(own);
+        // The cursor alone is written every sync; the rest of the state is
+        // written when it changes, so the standalone copy is the fresh one.
+        let cursor = match store.load_cursor() {
+            Some(cursor) if !cursor.is_empty() => cursor,
+            _ => saved.cursor,
+        };
         Self {
-            cursor: saved.cursor,
+            cursor,
             own_username: own.to_string(),
             contacts: saved.contacts,
             chats: saved.chats,
             messages: saved.messages,
+        }
+    }
+
+    /// Write just the cursor: cheap enough for every sync.
+    fn persist_cursor(&self, store: &AccountStore) {
+        if let Err(e) = store.save_cursor(&self.cursor) {
+            eprintln!("cannot save the cursor: {e:#}");
         }
     }
 
@@ -1935,6 +1948,7 @@ async fn sync_loop(
     const HONOUR: (u64, u64) = (8, 30);
 
     let mut interval = Duration::from_secs(FAST);
+    let mut syncs: u64 = 0;
     let mut first = true;
     let mut fast_left = 0u32;
     let mut hint = 0u32;
@@ -1972,8 +1986,14 @@ async fn sync_loop(
                 let mut guard = state.lock().unwrap();
                 guard.ingest(&messages);
                 guard.cursor = cursor.clone();
-                guard.persist(&store);
+                guard.persist_cursor(&store);
+                // The body only when it changed, plus a periodic full write so a
+                // crash cannot leave the two files far apart.
+                if count > 0 || syncs % 60 == 0 {
+                    guard.persist(&store);
+                }
                 drop(guard);
+                syncs += 1;
                 if first || count > 0 {
                     println!("sync: {} new messages", count);
                 }
