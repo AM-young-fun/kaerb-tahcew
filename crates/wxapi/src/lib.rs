@@ -1285,7 +1285,7 @@ pub async fn main() -> Result<()> {
             *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
             if verify_cfg.0 {
                 if verify_cfg.3 {
-                println!("（会发 3 条：文本 + 合成图片 + 合成语音；--text-only 只发文本）");
+                println!("（会发最多 4 条：文本 + 合成图片 + 现成视频 + 合成语音；--text-only 只发文本）");
             }
             verify(
                 &client,
@@ -1436,6 +1436,76 @@ fn synthesized_image(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// The smallest `.mp4` under the known WeChat data roots.
+///
+/// Video is the one payload that cannot be synthesised here - a real mp4 is
+/// needed for the phone to play it - and the account already has some cached
+/// ones from the official client, so the smallest is used.
+fn find_sample_video() -> Option<std::path::PathBuf> {
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    let mut roots = Vec::new();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        roots.push(std::path::PathBuf::from(home).join("Documents").join("WeChat Files"));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(std::path::PathBuf::from(appdata).join("Tencent").join("xwechat"));
+    }
+    for root in roots {
+        collect_smallest_mp4(&root, 6, &mut best);
+    }
+    best.map(|(_, path)| path)
+}
+
+fn collect_smallest_mp4(
+    dir: &std::path::Path,
+    depth: u32,
+    best: &mut Option<(u64, std::path::PathBuf)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_smallest_mp4(&path, depth - 1, best);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
+            if let Ok(meta) = entry.metadata() {
+                // Small enough to be a real clip, big enough not to be a stub.
+                if (4096..=8 * 1024 * 1024).contains(&meta.len())
+                    && best.as_ref().map(|(n, _)| meta.len() < *n).unwrap_or(true)
+                {
+                    *best = Some((meta.len(), path));
+                }
+            }
+        }
+    }
+}
+
+/// Duration in seconds from the `mvhd` atom, so the message metadata is honest.
+fn mp4_duration_seconds(path: &std::path::Path) -> Option<u32> {
+    let bytes = std::fs::read(path).ok()?;
+    let at = bytes.windows(4).position(|w| w == b"mvhd")?;
+    let version = *bytes.get(at + 4)?;
+    let (timescale, duration) = match version {
+        0 => (
+            u32::from_be_bytes(bytes.get(at + 16..at + 20)?.try_into().ok()?) as u64,
+            u32::from_be_bytes(bytes.get(at + 20..at + 24)?.try_into().ok()?) as u64,
+        ),
+        1 => (
+            u32::from_be_bytes(bytes.get(at + 24..at + 28)?.try_into().ok()?) as u64,
+            u64::from_be_bytes(bytes.get(at + 28..at + 36)?.try_into().ok()?) as u64,
+        ),
+        _ => return None,
+    };
+    if timescale == 0 || duration == 0 {
+        return None;
+    }
+    Some(((duration / timescale).clamp(1, 600)) as u32)
+}
+
 /// One second of a 440 Hz tone at 16 kHz mono, encoded as SILK.
 fn synthesized_voice(path: &std::path::Path) -> Result<()> {
     let pcm: Vec<i16> = (0..16_000)
@@ -1515,6 +1585,23 @@ pub async fn verify(
             },
             Err(e) => println!("!! 无法生成自检图片 / cannot synthesise the image: {e:#}"),
         }
+        match find_sample_video() {
+            Some(source) => {
+                let seconds = mp4_duration_seconds(&source).unwrap_or(5);
+                match media::send_video(client, &target, &source, seconds).await {
+                    Ok(outcome) if outcome.accepted => println!(
+                        "视频已发送并确认 / video accepted: id={:?} {seconds}s {} 字节（取自 {}）",
+                        outcome.server_message_id,
+                        outcome.uploaded_bytes,
+                        source.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                    ),
+                    Ok(outcome) => println!("!! 视频被拒 / video rejected: {outcome:?}"),
+                    Err(e) => println!("!! 视频发送失败 / video failed: {e:#}"),
+                }
+            }
+            None => println!("（没找到现成的 mp4，跳过视频；用 --media 也可以发图）"),
+        }
+
         match synthesized_voice(&voice_path) {
             Ok(()) => match media::send_voice(client, &target, &voice_path, 1_000).await {
                 Ok(outcome) if outcome.accepted => println!(
@@ -1688,6 +1775,42 @@ mod resolve_tests {
             51,
             1_700_000_500,
         )
+    }
+
+    #[test]
+    fn mp4_duration_reads_mvhd() {
+        let dir = std::env::temp_dir().join("wxapi-mvhd-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+
+        // a version-0 mvhd: 4 bytes version+flags, 8 created+modified, then
+        // timescale 1000 and duration 4500 -> 4 seconds
+        let mut atom = b"mvhd".to_vec();
+        atom.extend([0u8, 0, 0, 0]);
+        atom.extend([0u8; 8]);
+        atom.extend(1000u32.to_be_bytes());
+        atom.extend(4500u32.to_be_bytes());
+        std::fs::write(&path, &atom).unwrap();
+        assert_eq!(mp4_duration_seconds(&path), Some(4));
+
+        // a version-1 mvhd uses 64-bit fields further along
+        let mut atom = b"mvhd".to_vec();
+        atom.extend([1u8, 0, 0, 0]);
+        atom.extend([0u8; 16]);
+        atom.extend(600u32.to_be_bytes());
+        atom.extend(1800u64.to_be_bytes());
+        std::fs::write(&path, &atom).unwrap();
+        assert_eq!(mp4_duration_seconds(&path), Some(3));
+
+        // and a file with no mvhd, or a zero timescale, is reported as unknown
+        std::fs::write(&path, b"not really an mp4").unwrap();
+        assert_eq!(mp4_duration_seconds(&path), None);
+        let mut atom = b"mvhd".to_vec();
+        atom.extend([0u8; 12]);
+        atom.extend(0u32.to_be_bytes());
+        atom.extend(100u32.to_be_bytes());
+        std::fs::write(&path, &atom).unwrap();
+        assert_eq!(mp4_duration_seconds(&path), None);
     }
 
     #[test]

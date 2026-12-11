@@ -230,6 +230,9 @@ async fn handlers_work_against_the_mock() -> Result<()> {
         "one from the explicit send above, one from the self-media run"
     );
     assert_eq!(mock.state.lock().unwrap().sent_voices, 1, "and a voice note");
+    // The video comes from a real mp4 on this machine, so it is only guaranteed
+    // to have happened for the explicit send above.
+    assert!(mock.state.lock().unwrap().sent_videos >= 1);
 
     // an unknown name is reported, and sends nothing further
     wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None, false).await;

@@ -66,6 +66,7 @@ pub struct State {
     /// How many `uploadmsgimg` and `uploadvoice` calls arrived.
     pub sent_images: usize,
     pub sent_voices: usize,
+    pub sent_videos: usize,
 }
 
 pub struct Mock {
@@ -595,7 +596,10 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                     mock.state.lock().unwrap().sent_images += 1;
                     media_ack(&body, 10)?
                 }
-                149 => media_ack(&body, 6)?,
+                149 => {
+                    mock.state.lock().unwrap().sent_videos += 1;
+                    media_ack(&body, 6)?
+                }
                 127 => {
                     mock.state.lock().unwrap().sent_voices += 1;
                     voice_ack(&body)?
