@@ -1593,7 +1593,9 @@ pub async fn main() -> Result<()> {
     println!(
         "手机上将显示 / the phone will list this login as: 「{}」({}){}",
         device_name(),
-        cli.device_type.clone().unwrap_or_else(|| "UnifiedPCLinux x86_64".into()),
+        // Print what the pinned device actually reports, not the compile-time
+        // default: the pin in state/ is what every request carries.
+        device.device_type.clone(),
         if cli.device_name.is_some() || cli.device_type.is_some() {
             ""
         } else {

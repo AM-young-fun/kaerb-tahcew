@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 /// The native client version word of WeChat 4.1.13.26 (`-227271398` as i32).
 pub const CLIENT_VERSION: i32 = -227271398;
 /// The profile the client advertises: a Linux desktop build.
-pub const DEVICE_TYPE: &str = "UnifiedPCLinux x86_64";
+// Report a Windows profile: the server should see an ordinary Windows PC, not the
+// Linux build this crate is modelled on.
+pub const DEVICE_TYPE: &str = "Windows 10";
 
 /// What the client reports as its 设备类型. `DEVICE_TYPE` stays the default;
 /// a binary may set this once at startup to present another platform profile.

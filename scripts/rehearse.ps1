@@ -5,6 +5,26 @@
 #   scripts\rehearse.ps1            # build if needed, then rehearse
 #   scripts\rehearse.ps1 -NoBuild   # reuse the binaries
 #
+# A stray mock_server from an interrupted run holds 80/443 and the rehearsal then waits
+# forever. Say so and stop, rather than hang.
+foreach ($port in 80, 443) {
+    $busy = $false
+    try {
+        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
+        $listener.Start()
+        $listener.Stop()
+    } catch {
+        $busy = $true
+    }
+    if ($busy) {
+        $owner = (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+                  Select-Object -First 1 -ExpandProperty OwningProcess)
+        $name = if ($owner) { (Get-Process -Id $owner -ErrorAction SilentlyContinue).Name } else { "unknown" }
+        Write-Host "port $port is already in use by $name (pid $owner) - stop it and re-run"
+        exit 2
+    }
+}
+
 # The checks have teeth: setting the mock's echo_budget or qr_budget to zero reddens
 # exactly the matching check ("the event stream pushed a message", "a failed first
 # challenge was retried") and nothing else - tried once, on purpose.
