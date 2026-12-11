@@ -41,6 +41,22 @@ async fn main() -> Result<()> {
     println!("short link OK: {} plaintext bytes", reply.len());
 
     let envelope = split(&reply)?;
+    {
+        let parts = prelogin.parts();
+        let fixture = serde_json::json!({
+            "captured": "live getloginqrcode reply, iPhone-approved not required",
+            "region": region,
+            "reply": hex::encode(&envelope.payload),
+            "local_private": hex::encode(&parts.local_private),
+            "plain": hex::encode(&parts.plain),
+            "encrypted_payload": hex::encode(&parts.encrypted_payload),
+            "derived": hex::encode(&parts.derived),
+        });
+        let path = std::path::Path::new("crates/wxproto/fixtures/live-getloginqrcode.json");
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_vec_pretty(&fixture)?)?;
+        println!("wrote {}", path.display());
+    }
     println!(
         "envelope: ret={} cgi={} enc={} comp={} pre_len={} cookie={:?} payload={} bytes",
         envelope.return_code,
