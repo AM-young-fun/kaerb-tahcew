@@ -38,6 +38,11 @@ verification and QR parse (`fixtures/live-getloginqrcode.json`).
 
 ## Not yet exercised against the server
 
+The self check also exercises the CDN half for free: it synthesises a PNG and
+runs the whole getcdndns -> endpoint -> AES-128-ECB -> /uploadv3 chain without
+submitting a message, so the first real image is not also the first test of the
+upload path. Only uploadmsgimg itself stays unproven.
+
 Everything behind a phone approval: `secmanualauth` completion, the `-301`
 retry, contact bootstrap, `getcontact`, NewSync decode, `newsendmsg`, the CDN
 upload and the three media submits, `getcdndns`, and the LAN challenge upload.
