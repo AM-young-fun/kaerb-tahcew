@@ -13,6 +13,8 @@
 //! The mock approves the challenge on its own, so nothing needs a phone.
 
 #[path = "../tests/mock/mod.rs"]
+// The module carries helpers only the tests reach for.
+#[allow(dead_code)]
 mod mock;
 
 use std::sync::Arc;
