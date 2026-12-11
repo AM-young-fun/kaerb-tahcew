@@ -702,7 +702,9 @@ pub async fn logout(State(app): State<App>) -> Json<Value> {
     };
     app.client.forget_account();
     let removed = std::fs::remove_file(app.store.account_path()).is_ok();
-    app.store.clear_qr();
+    // The challenge is *not* cleared: a login attempt may still be polling it,
+    // and dropping the persisted copy would lose the resume point while the link
+    // in status kept pointing at it.
     app.store.clear_pending();
     *app.state.lock().unwrap() = LocalState::default();
     app.shutdown
@@ -1841,8 +1843,6 @@ pub async fn run_session(
         println!("已登出，重新开始扫码流程 / logged out, requesting a new challenge");
         shutdown.store(false, std::sync::atomic::Ordering::Relaxed);
         client.forget_account();
-        *app_qr.lock().unwrap() = None;
-        *link_holder.lock().unwrap() = None;
         *phase.lock().unwrap() = None;
     }
 }
