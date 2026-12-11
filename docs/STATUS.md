@@ -232,6 +232,8 @@ Its boundary behaves exactly as documented, checked route by route:
 | `DELETE /v1/sessions/{id}` without a key | 401 |
 | `DELETE /v1/sessions/{id}` with the key | 204, and the session then answers 404 |
 | `GET /v1/sessions/nope` | 404 |
+| `GET …/chats` or `…/contacts` before a scan | 200 with what the session has (nothing yet) |
+| `POST …/send/text` before a scan | 502 - a clear refusal, not a 500 |
 
 ### The image: reviewed, not yet built
 

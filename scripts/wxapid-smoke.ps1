@@ -8,7 +8,9 @@
 # What it asserts:
 #   /healthz is public, /v1 without a key is 401, with the key (header or bearer)
 #   is 200; qr.png is public; DELETE without a key is 401 and with it is 204, after
-#   which the session 404s; an unknown id is 404; and POST /v1/sessions hands back
+#   which the session 404s; an unknown id is 404; an unbound session answers 200 on
+#   the reads and 502 on a send (so it can never drift to a 500); and POST /v1/sessions
+#   hands back
 #   a real login link.
 param([switch]$NoBuild, [int]$Port = 8798)
 
