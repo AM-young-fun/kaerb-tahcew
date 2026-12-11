@@ -34,8 +34,7 @@ COPY --from=build /src/target/release/wxapid /usr/local/bin/wxapid
 ENV WXAPI_BIND=0.0.0.0 \
     WXAPI_PORT=8080 \
     WXAPI_DB=/data/wxapi.db \
-    WXAPI_INCOMING=/data/incoming \
-    WXAPI_DEVICE_NAME=wxapi-service
+    WXAPI_INCOMING=/data/incoming
 
 VOLUME ["/data"]
 EXPOSE 8080

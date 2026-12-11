@@ -42,8 +42,9 @@ pub struct Account {
 #[derive(Clone)]
 pub struct Mochi {
     pub secret: String,
-    /// Which bound session sends the replies.
-    pub session: String,
+    /// Pin a session when several accounts are bound; otherwise the newest
+    /// bound account is used, so scanning the QR is all a user has to do.
+    pub session: Option<String>,
     /// Mochi's callback, `https://<mochi>/webhook/custom/<botId>`.
     pub callback: Option<String>,
     /// Shown as the account name in Mochi.
@@ -104,6 +105,17 @@ impl Service {
         self.mochi.as_ref()
     }
 
+    /// The session replies go out from: the pinned one, else the newest bound.
+    pub fn mochi_session_id(&self) -> Result<Option<String>> {
+        match self.mochi.as_ref() {
+            Some(mochi) => match &mochi.session {
+                Some(pinned) if !pinned.trim().is_empty() => Ok(Some(pinned.clone())),
+                _ => self.db.latest_bound_session(),
+            },
+            None => Ok(None),
+        }
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }
@@ -135,7 +147,7 @@ impl Service {
         let raw = wxproto::crypto::random::<16>().context("generate a session id")?;
         let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let now = now();
-        self.db.create_session(&id, &self.computer_name(&id), now)?;
+        self.db.create_session(&id, &self.computer_name(), now)?;
 
         let account = Arc::new(Account {
             id: id.clone(),
@@ -149,7 +161,7 @@ impl Service {
             .unwrap()
             .insert(id.clone(), account.clone());
 
-        let name = self.computer_name(&id);
+        let name = self.computer_name();
         let first = account.client.start_qr_login(&name).await?;
         self.publish_qr(&account, &first)?;
         let link = first.login_link();
@@ -164,9 +176,10 @@ impl Service {
         Ok((id, link))
     }
 
-    fn computer_name(&self, id: &str) -> String {
-        let short = &id[..id.len().min(6)];
-        format!("{}-{}", self.device_base, short)
+    /// What the phone shows. Deliberately a plain desktop name: the session id
+    /// is an implementation detail, not something a login card should reveal.
+    fn computer_name(&self) -> String {
+        self.device_base.clone()
     }
 
     pub fn account(&self, id: &str) -> Option<Arc<Account>> {
@@ -219,7 +232,7 @@ impl Service {
         mut attempt: wxproto::client::LoginAttempt,
     ) -> Result<()> {
         let deadline = std::time::Instant::now() + LOGIN_DEADLINE;
-        let computer_name = self.computer_name(&account.id);
+        let computer_name = self.computer_name();
         let mut challenge_at = std::time::Instant::now();
         let mut last_note = std::time::Instant::now();
         loop {

@@ -25,6 +25,7 @@ pub struct SessionRow {
     pub created_at: i64,
     pub own_username: Option<String>,
     pub uin: Option<i64>,
+    pub device_name: String,
 }
 
 impl Db {
@@ -132,7 +133,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT id, status, login_link, created_at, own_username, uin
+                "SELECT id, status, login_link, created_at, own_username, uin, device_name
                  FROM sessions WHERE id = ?1",
                 params![id],
                 |row| {
@@ -143,6 +144,7 @@ impl Db {
                         created_at: row.get(3)?,
                         own_username: row.get(4)?,
                         uin: row.get(5)?,
+                        device_name: row.get(6)?,
                     })
                 },
             )
@@ -153,7 +155,7 @@ impl Db {
     pub fn list_sessions(&self) -> Result<Vec<SessionRow>> {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
-            "SELECT id, status, login_link, created_at, own_username, uin
+            "SELECT id, status, login_link, created_at, own_username, uin, device_name
              FROM sessions ORDER BY created_at DESC",
         )?;
         let rows = statement
@@ -165,6 +167,7 @@ impl Db {
                     created_at: row.get(3)?,
                     own_username: row.get(4)?,
                     uin: row.get(5)?,
+                    device_name: row.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -209,6 +212,20 @@ impl Db {
             Some(json) => Ok(Some(serde_json::from_str(&json)?)),
             None => Ok(None),
         }
+    }
+
+    /// The most recently bound account, for callers that do not pin a session.
+    pub fn latest_bound_session(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE account_json IS NOT NULL
+                 ORDER BY updated_at DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(id)
     }
 
     pub fn bound_sessions(&self) -> Result<Vec<String>> {

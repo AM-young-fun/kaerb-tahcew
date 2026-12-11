@@ -11,11 +11,12 @@ bridge，所以那四个输入框可以直接填它的地址。
 | 变量 | 值 | 说明 |
 | --- | --- | --- |
 | `WXAPI_MOCHI_SECRET` | 你填在 Mochi 的 Shared secret（≥16 字符） | 双向验签用，建议 `openssl rand -hex 32` |
-| `WXAPI_MOCHI_SESSION` | 已绑定的会话 id | 回复从这个微信会话发出去；先 `POST /v1/sessions` 扫码拿到 |
+| `WXAPI_MOCHI_SESSION` | **可选** | 不填就用**最近绑定的那个账号**（在 `/` 扫码即为绑定）。只有同时绑了多个微信号、想固定其中一个时才需要填 |
 | `WXAPI_MOCHI_CALLBACK` | `https://<你的 mochi>/webhook/custom/<botId>` | Mochi 页面给的 callback URI，微信新消息推到这里 |
 | `WXAPI_MOCHI_NAME` | 可选，默认 `WeChat` | 显示在 Mochi 的 "Live as …" |
 
-`WXAPI_MOCHI_SECRET` 和 `WXAPI_MOCHI_SESSION` 任一缺失，bridge 就不启用（路由返回 404）。
+只有 `WXAPI_MOCHI_SECRET` 是必需的（≥16 字符）；缺了 bridge 不启用，`/mochi/*` 返回 503 并说明原因。
+会话不需要配置：用户在 `/` 页面扫码绑定后，bridge 自动用它回复；配了 `WXAPI_MOCHI_SESSION` 则是固定某个账号。
 
 ## 二、Mochi 表单怎么填
 

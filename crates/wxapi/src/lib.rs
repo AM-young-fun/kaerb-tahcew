@@ -1375,7 +1375,9 @@ fn default_device_name() -> String {
     random_device_name()
 }
 
-fn random_device_name() -> String {
+/// A plausible desktop name, e.g. "Alex's MacBookPro". Used by the single
+/// account resolver and as the service's per-install default.
+pub fn random_device_name() -> String {
     const NAMES: &[&str] = &[
         "Alex", "Cindy", "Daniel", "Eric", "Fiona", "Grace", "Henry", "Ivan", "Jason", "Kevin",
         "Leo", "Lily", "Mia", "Nora", "Oscar", "Ryan", "Sam", "Sophie", "Tony", "Vera",

@@ -13,7 +13,8 @@ services:
       WXAPI_API_KEY: ${WXAPI_API_KEY:?set WXAPI_API_KEY}
       # What the QR URL is built from. Point it at the address your callers use.
       WXAPI_PUBLIC_URL: ${WXAPI_PUBLIC_URL:-http://localhost:8080}
-      WXAPI_DEVICE_NAME: ${WXAPI_DEVICE_NAME:-wxapi-service}
+      # Leave unset for a generated "<Name>'s MacBookPro" name.
+      WXAPI_DEVICE_NAME: ${WXAPI_DEVICE_NAME:-}
       WXAPI_DEVICE_TYPE: ${WXAPI_DEVICE_TYPE:-}
       WXAPI_MAX_SESSIONS: ${WXAPI_MAX_SESSIONS:-32}
       # New messages are POSTed here as well as streamed over SSE.

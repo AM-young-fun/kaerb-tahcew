@@ -62,8 +62,12 @@ async fn main() -> anyhow::Result<()> {
     let incoming = std::env::var("WXAPI_INCOMING")
         .map(PathBuf::from)
         .unwrap_or_else(|_| db_path.parent().unwrap_or(std::path::Path::new(".")).join("incoming"));
+    // No "wxapi-service-abcdef" on the login card: a plain desktop name, or
+    // whatever WXAPI_DEVICE_NAME says.
     let device_name = std::env::var("WXAPI_DEVICE_NAME")
-        .unwrap_or_else(|_| "wxapi-service".into());
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(wxapi::random_device_name);
     let device_type = std::env::var("WXAPI_DEVICE_TYPE").ok().filter(|v| !v.is_empty());
     let public_base = std::env::var("WXAPI_PUBLIC_URL")
         .ok()
@@ -83,20 +87,21 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(32);
-    let mochi = match (
-        std::env::var("WXAPI_MOCHI_SECRET").ok().filter(|v| v.len() >= 16),
-        std::env::var("WXAPI_MOCHI_SESSION").ok().filter(|v| !v.is_empty()),
-    ) {
-        (Some(secret), Some(session)) => Some(Mochi {
+    let mochi = std::env::var("WXAPI_MOCHI_SECRET")
+        .ok()
+        .filter(|v| v.len() >= 16)
+        .map(|secret| Mochi {
             secret,
-            session,
+            // Optional: pin a session, otherwise the newest bound account is
+            // used - scanning on / is enough, nothing else to configure.
+            session: std::env::var("WXAPI_MOCHI_SESSION")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
             callback: std::env::var("WXAPI_MOCHI_CALLBACK")
                 .ok()
                 .filter(|v| !v.is_empty()),
             name: std::env::var("WXAPI_MOCHI_NAME").unwrap_or_else(|_| "WeChat".into()),
-        }),
-        _ => None,
-    };
+        });
 
     let webhook = std::env::var("WXAPI_WEBHOOK_URL")
         .ok()
@@ -143,18 +148,20 @@ async fn main() -> anyhow::Result<()> {
         println!("resumed {resumed} bound session(s) from {}", db_path.display());
     }
 
-    let secret_set = std::env::var("WXAPI_MOCHI_SECRET").is_ok_and(|v| v.len() >= 16);
-    let session_set = std::env::var("WXAPI_MOCHI_SESSION").is_ok_and(|v| !v.is_empty());
-    if secret_set != session_set {
+    if mochi.is_none() && std::env::var("WXAPI_MOCHI_SECRET").is_ok() {
         eprintln!(
-            "warn: mochi bridge is off - set both WXAPI_MOCHI_SECRET (16+ chars) and \
-             WXAPI_MOCHI_SESSION; /mochi/* will answer 503 until then"
+            "warn: WXAPI_MOCHI_SECRET is set but shorter than 16 characters; \
+             the mochi bridge stays off and /mochi/* answers 503"
         );
     }
     if let Some(mochi) = &mochi {
         println!(
             "mochi bridge enabled: session {} (callback: {})",
-            &mochi.session[..8.min(mochi.session.len())],
+            mochi
+                .session
+                .as_deref()
+                .map(|s| &s[..8.min(s.len())])
+                .unwrap_or("newest bound"),
             mochi.callback.as_deref().unwrap_or("none")
         );
     }
@@ -337,6 +344,7 @@ async fn session_status(
         "own_username": row.own_username,
         "uin": row.uin,
         "created_at": row.created_at,
+        "device_name": row.device_name,
     })))
 }
 
@@ -588,7 +596,7 @@ fn mochi_check(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<(), ApiErr
         // routes", 503 means "the routes are here but the bridge is off".
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
-            "mochi bridge is not configured: set WXAPI_MOCHI_SECRET (16+ chars) and WXAPI_MOCHI_SESSION".into(),
+            "mochi bridge is not configured: set WXAPI_MOCHI_SECRET (16+ chars)".into(),
         ));
     };
     let timestamp = headers
@@ -756,10 +764,15 @@ async fn mochi_send_image(
 }
 
 fn mochi_session(ctx: &Ctx) -> Result<String, ApiError> {
-    ctx.mochi
-        .as_ref()
-        .map(|m| m.session.clone())
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "mochi bridge is not configured".into()))
+    ctx.service
+        .mochi_session_id()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "no bound session yet: open / and scan the QR first".into(),
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -892,6 +905,7 @@ async fn public_status(
         "bound": row.status == "bound",
         "own_username": row.own_username,
         "login_link": row.login_link,
+        "device_name": row.device_name,
         "qr_url": format!("/v1/sessions/{}/qr.png", row.id),
     })))
 }
