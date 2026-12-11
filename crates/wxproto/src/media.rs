@@ -543,7 +543,6 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
         p::uint(36, 0),
         p::uint(41, 0),
     ];
-    fields.retain(|f| !f.is_empty());
     let body = p::message(&fields)?;
     let reply = client
         .rpc(110, "/cgi-bin/micromsg-bin/uploadmsgimg", &body)
@@ -551,10 +550,20 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
     let f = p::decode(&reply)?;
     let code = p::base_code(&f)?;
     ensure!(code == 0, "uploadmsgimg returned {code}");
+    // Fields 3/4/5 echo the client id, own username and destination.
+    let echoed = |number: u32| -> Result<String> {
+        let nested = p::decode(p::data(&f, number)?)?;
+        Ok(String::from_utf8(p::data(&nested, 1)?.to_vec())?)
+    };
+    ensure!(echoed(3)? == client_id, "image client id not echoed");
+    ensure!(echoed(4)? == state.own_username, "image sender not echoed");
+    ensure!(echoed(5)? == destination, "image destination not echoed");
+    let server_message_id = p::scalar(&f, 10)?;
+    ensure!(server_message_id != 0, "image has no server message id");
     Ok(MediaOutcome {
         accepted: true,
         message_type: 3,
-        server_message_id: Some(p::scalar(&f, 10)?.to_string()),
+        server_message_id: Some(server_message_id.to_string()),
         uploaded_bytes: plain.len(),
         file_id,
     })
@@ -627,10 +636,12 @@ pub async fn send_video(
     let f = p::decode(&reply)?;
     let code = p::base_code(&f)?;
     ensure!(code == 0, "uploadvideo returned {code}");
+    let server_message_id = p::scalar(&f, 6)?;
+    ensure!(server_message_id != 0, "video has no server message id");
     Ok(MediaOutcome {
         accepted: true,
         message_type: 43,
-        server_message_id: Some(p::scalar(&f, 6)?.to_string()),
+        server_message_id: Some(server_message_id.to_string()),
         uploaded_bytes: plain.len(),
         file_id: video_id,
     })
@@ -656,7 +667,15 @@ pub async fn send_voice(
             && encoded.get(1..10) == Some(b"#!SILK_V3"),
         "not a SILK voice note"
     );
-    let client_id = format!("v{}", unix_time()?);
+    // The voice client id must be >= 16 chars drawn from `[A-Za-z0-9_-]`.
+    let client_id = format!("wxapi{}{}", unix_time()?, hex::encode(random::<4>()?));
+    ensure!(
+        client_id.len() >= 16
+            && client_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "invalid voice client id"
+    );
     let created_at = unix_time()?;
     let ranges: Vec<(usize, usize)> = (0..encoded.len())
         .step_by(VOICE_CHUNK)
@@ -696,8 +715,16 @@ pub async fn send_voice(
             .rpc(127, "/cgi-bin/micromsg-bin/uploadvoice", &body)
             .await?;
         let f = p::decode(&reply)?;
-        let code = p::base_code(&f)?;
+        // `uploadvoice` is the one media CGI whose return code sits in field 10
+        // (fields 1/2/6 are identity strings there), not in field 1.
+        let code = p::base_code(&p::decode(p::data(&f, 10)?)?)?;
         ensure!(code == 0, "uploadvoice range {index} returned {code}");
+        for number in [3, 4, 5, 7, 8, 9] {
+            p::scalar(&f, number)?;
+        }
+        if !final_range {
+            ensure!(p::scalar(&f, 9)? == 0, "server did not ask for more ranges");
+        }
         if final_range {
             let id = p::scalar(&f, 12)?;
             ensure!(id != 0, "final voice range has no message id");
