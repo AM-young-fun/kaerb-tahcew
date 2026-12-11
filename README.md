@@ -32,13 +32,11 @@ finally confirming the conversation carries them. Nothing else is touched, so no
 group is reached by surprise; `/api/status` shows how far the phone got.
 
 Nothing needs a phone to be *proved*, either: `scripts\rehearse.ps1` drives a real
-release binary against the offline mock and checks nineteen steps - challenge,
-approval, exchange, self check, four sends by path, one by url, a group text and
-its roster, the round trip, a restart that keeps the challenge, a restart that
-reuses the session, a stale session that renews, a restart that
-keeps the challenge, restarts that reuse and renew a session, a refusal that
-escalates through a phone push, a logout that starts a fresh challenge, and the
-event stream.
+release binary against the offline mock and checks nineteen steps - a challenge,
+an approval, the credential exchange, the read-only self check, four sends by path
+and one by url, a group text and its roster, the round trip, four process starts
+(one killed mid-challenge, one reusing the session, one renewing after a refusal
+that escalates through a phone push, one after a logout), and the event stream.
 
 ```text
 $ wxapi --state-dir ./state --port 8765
