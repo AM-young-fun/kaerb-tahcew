@@ -218,13 +218,21 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     assert_eq!(mock.state.lock().unwrap().sent_text.len(), before);
 
     // and verify, which sends exactly one text to the named contact
-    wxapi::verify(&app.client, &app.state, &app.store, "Mock Friend", None).await;
+    wxapi::verify(&app.client, &app.state, &app.store, "Mock Friend", None, true).await;
     let sent = mock.state.lock().unwrap().sent_text.clone();
     assert_eq!(sent.len(), before + 1, "verify sends exactly one text");
     assert!(sent.last().unwrap().contains("客户端已连通"));
 
+    // the self-media run also sent one image and one voice note
+    assert_eq!(
+        mock.state.lock().unwrap().sent_images,
+        2,
+        "one from the explicit send above, one from the self-media run"
+    );
+    assert_eq!(mock.state.lock().unwrap().sent_voices, 1, "and a voice note");
+
     // an unknown name is reported, and sends nothing further
-    wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None).await;
+    wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None, false).await;
     assert_eq!(mock.state.lock().unwrap().sent_text.len(), sent.len());
 
     serving.abort();
