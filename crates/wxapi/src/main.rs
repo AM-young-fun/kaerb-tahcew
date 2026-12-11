@@ -484,6 +484,33 @@ async fn send_text(
 }
 
 #[derive(Deserialize)]
+struct ProbeBody {
+    path: String,
+    /// Destination only affects the CDN `touser`; any identity works.
+    #[serde(default)]
+    to: Option<String>,
+}
+
+/// Upload the media and report what the CDN returned, sending no message.
+async fn probe_image(
+    State(app): State<App>,
+    Json(body): Json<ProbeBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let to = match body.to.clone() {
+        Some(to) => resolve(&app, &to)?,
+        None => app
+            .client
+            .account()
+            .map(|a| a.own_username)
+            .ok_or_else(|| (StatusCode::BAD_GATEWAY, "not logged in".into()))?,
+    };
+    let report = media::probe_image(&app.client, &to, PathBuf::from(&body.path).as_path())
+        .await
+        .map_err(err)?;
+    Ok(Json(json!({ "to": to, "report": report })))
+}
+
+#[derive(Deserialize)]
 struct MediaBody {
     to: String,
     path: String,
@@ -695,6 +722,7 @@ async fn main() -> Result<()> {
         .route("/api/send/image", post(send_image))
         .route("/api/send/video", post(send_video))
         .route("/api/send/voice", post(send_voice))
+        .route("/api/probe/image", post(probe_image))
         .with_state(app);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

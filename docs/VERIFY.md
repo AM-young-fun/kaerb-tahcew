@@ -75,6 +75,26 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8765/api/send/text `
 
 ---
 
+## 3.5 先用 probe 验证 CDN 上传（不发消息）
+
+图片/视频要先上传到 CDN，这一步最容易出问题。**probe 只上传、不提交消息**，
+所以可以放心先跑，验证完再真发：
+
+`powershell
+Invoke-RestMethod -Method Post http://127.0.0.1:8765/api/probe/image 
+  -ContentType application/json 
+  -Body '{"path":"C:\\path\\to\\a.jpg","to":"张三"}'
+`
+
+期望返回里有 
+eport.uploaded = true、非空的 ile_id / 	humb_file_id、
+endpoints 是公网 IPv4。到这一步 CDN 链路就是通的，真发只剩一个 CGI。
+
+语音**不走 CDN**（uploadvoice 把 SILK 分片内联在请求里），所以语音没有 probe，
+只能真发。
+
+---
+
 ## 4. 图片 / 视频 / 语音
 
 图片（jpg/png 任意，缩略图会自动生成）：
