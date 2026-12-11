@@ -1091,7 +1091,9 @@ fn contact_sync_reply() -> Result<Vec<u8>> {
             4,
             &p::message(&[
                 p::int32(1, 2), // ModContact
-                p::bytes(2, &mod_contact(FRIEND, "Mock Friend", "备注")?),
+                // The nickname matches the binary's default --contact, so the rehearsal exercises
+        // the default path rather than overriding it.
+        p::bytes(2, &mod_contact(FRIEND, "张三", "备注")?),
             ])?,
         ),
     ])

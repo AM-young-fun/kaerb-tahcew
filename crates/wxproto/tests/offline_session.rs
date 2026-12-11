@@ -97,7 +97,7 @@ async fn offline_session_against_the_mock() -> Result<()> {
     let contacts = client.sync_contacts(4).await?;
     assert_eq!(contacts.len(), 1);
     assert_eq!(contacts[0].username, FRIEND);
-    assert_eq!(contacts[0].nickname.as_deref(), Some("Mock Friend"));
+    assert_eq!(contacts[0].nickname.as_deref(), Some("张三"));
     assert_eq!(contacts[0].remark.as_deref(), Some("备注"));
     assert_eq!(contacts[0].alias.as_deref(), Some("mock-alias"));
     assert!(contacts[0].large_avatar_url.is_some());

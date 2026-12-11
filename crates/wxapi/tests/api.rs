@@ -313,7 +313,7 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     assert_eq!(mock.state.lock().unwrap().sent_text.len(), before);
 
     // and verify, which sends exactly one text to the named contact
-    wxapi::verify(&app.client, &app.state, &app.store, "Mock Friend", None, true).await;
+    wxapi::verify(&app.client, &app.state, &app.store, "张三", None, true).await;
     let sent = mock.state.lock().unwrap().sent_text.clone();
     assert_eq!(sent.len(), before + 1, "verify sends exactly one text");
     assert!(sent.last().unwrap().contains("客户端已连通"));
@@ -396,7 +396,7 @@ async fn handlers_work_against_the_mock() -> Result<()> {
         port,
         "POST",
         "/api/send/text",
-        Some(r#"{"to":"Mock Friend","text":"over http"}"#),
+        Some(r#"{"to":"张三","text":"over http"}"#),
     )
     .await?;
     assert_eq!(status, 200, "{body}");

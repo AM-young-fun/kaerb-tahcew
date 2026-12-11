@@ -48,8 +48,7 @@ Write-Host ("challenge before the restart: " + $linkBefore)
 
 $wxapi = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
     -ArgumentList "--state-dir", (Join-Path $dir "state"), "--port", "8767", `
-                  "--long-host", "127.0.0.1", "--short-host", "127.0.0.1", "--verify", 
-                  "--contact", "wxid_mock_friend" `
+                  "--long-host", "127.0.0.1", "--short-host", "127.0.0.1", "--verify" `
     -WorkingDirectory $root -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $dir "wxapi.out") -RedirectStandardError (Join-Path $dir "wxapi.err")
 

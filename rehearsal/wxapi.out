@@ -1,6 +1,6 @@
-设备名 / device name: Jason's MacBook Pro
+设备名 / device name: Jason's Mac mini
 固定机房 / pinned hosts: 127.0.0.1 + 127.0.0.1
-设备标识 / device id: 6c303064…（UnifiedPCLinux x86_64，已随 state 目录固定）
+设备标识 / device id: 6c393437…（UnifiedPCLinux x86_64，已随 state 目录固定）
 HTTP API: http://127.0.0.1:8767
 发现上次已确认但未换凭证的登录 / retrying a previously approved login
 登录成功: uin=305419896 账号=wxid_mock_self
@@ -16,7 +16,7 @@ HTTP API: http://127.0.0.1:8767
   其中可解析的聊天消息: 1 条
 心跳自检 / heartbeat ok: 服务端建议间隔 240s, selector 7（我们目前每 8s 同步一次）
 -- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
-  CDN 上传自检通过 / probe ok: {"aes_key_hex":"c3014f5ace9004100fa24796032547f6","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
+  CDN 上传自检通过 / probe ok: {"aes_key_hex":"89c19a89e8d0b61f8983bdf74a94fa84","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
   SILK 编码自检 / encoder ok: 4230 字节, 1 秒样本, 头部 [02, 23, 21, 53, 49, 4c, 4b, 5f, 56, 33]
 -- 自检结束 / self check done --
 目标联系人 / target: 备注 (wxid_mock_friend)
