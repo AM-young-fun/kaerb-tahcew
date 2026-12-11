@@ -72,13 +72,40 @@ Seven things that each cost a wasted scan, all fixed and committed:
 6. A stale saved session had no recovery — now `secautoauth` renews with no scan.
 7. The login gave up after 15 minutes — now 24 h, so waking up late still works.
 
+## Faults found by reading spec against code, not by a scan
+
+Each of these passed every test the repo had - because the offline mock mirrors
+the encoder, so a shared mistake passes either way. They were found by walking the
+condensed spec against the implementation, and each now has a test that asserts the
+literal field order or rule:
+
+* the room decoder read field 4 (a *delta*) as the member list, so a roster would
+  have come back partial; field 7 is the full one, field 6 its count;
+* a voice note's later ranges never carried the message id, which only non-final
+  replies supply (field 7) and a continuation must repeat (field 6);
+* the image and video request field orders had never been pinned - including that
+  field 23 is height *before* field 24 width, and that the video's field 2 is a bare
+  client id where the image's is an `sk`;
+* the video request's field 26 hashed a length-many zero buffer instead of the real
+  bytes, which is only right for an all-zero file;
+* `decode_contacts` ignored the declared count and the per-slot result codes, so a
+  short or long reply misaligned silently and any empty identity was skipped
+  regardless of the code;
+* the sync loop never sent the heartbeat that the call order lists, and ignored the
+  interval the service asks for; `decode_heartbeat` also required both hint fields;
+* `/api/qr` served the PNG with no content type, so a browser downloaded it;
+* a logout left the process with a `login_link` nobody was polling, and
+  `state/device.json` was regenerated per challenge instead of per installation;
+* a fresh `--state-dir` made every save fail silently, because `std::fs::write`
+  does not create the directory.
+
 ## Risk posture
 
 | concern | handling |
 | --- | --- |
-| the account is shared with the official client | handshake cached ~50 min; sync every 8 s (20 s after a failure); < 1 small request/s while waiting for a scan |
+| the account is shared with the official client | handshake cached ~50 min; the sync cadence follows the service's own heartbeat hint, clamped to 8-30 s (8 s for eight polls after a message, 20 s after a failure); < 1 small request/s while waiting for a scan |
 | a fresh login may displace another desktop login | only the scan does that; requesting a challenge is free |
-| duplicate messages | nothing is auto-resent after a submit; one text, then one image if asked |
+| duplicate messages | nothing is auto-resent after a submit: a prelogin call retries once, an authenticated one does not, because a resent media range could put a second copy in front of the contact. `--verify` stops at one text (plus one image, video and voice unless `--text-only`), all to one contact |
 | a wrong recipient | `--verify` resolves the contact from the address book and sends nothing if it is not found |
 | media before the risky half | `POST /api/probe/image` uploads to the CDN without sending |
 
