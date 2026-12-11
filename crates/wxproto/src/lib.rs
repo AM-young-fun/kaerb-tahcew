@@ -64,7 +64,10 @@ pub const DEFAULT_SHORT_HOST: &str = "short.weixin.qq.com";
 /// payload itself is always inside an MMTLS record.
 pub const NATIVE_PORT: u16 = 80;
 
-pub use client::{AccountState, Client, DeviceProfile, LoginStatus, CLIENT_VERSION, DEVICE_TYPE};
+pub use client::{
+    AccountState, Client, DeviceProfile, LoginAttempt, LoginStatus, PendingAuth,
+    CLIENT_VERSION, DEVICE_TYPE,
+};
 pub use wire::{AddMessage, Contact, SendReceipt, SyncBatch};
 pub use qr::console_qr;
 pub use store::AccountStore;

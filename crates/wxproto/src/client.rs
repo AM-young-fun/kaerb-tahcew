@@ -135,7 +135,7 @@ pub(crate) fn test_state() -> AccountState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoginStatus {
     Pending,
     Scanned,
@@ -150,16 +150,50 @@ pub struct LoginAttempt {
     pub computer_name: String,
     pub qr_png: Vec<u8>,
     pub identifier: Vec<u8>,
-    notify_key: Vec<u8>,
-    cookie: Vec<u8>,
-    status: LoginStatus,
-    credential3: Option<Vec<u8>>,
-    credential4: Option<Vec<u8>>,
+    pub notify_key: Vec<u8>,
+    pub cookie: Vec<u8>,
+    pub status: LoginStatus,
+    pub credential3: Option<Vec<u8>>,
+    pub credential4: Option<Vec<u8>>,
 }
 
 impl LoginAttempt {
     pub fn status(&self) -> LoginStatus {
         self.status
+    }
+
+    /// Rebuild an attempt that a phone already approved, so the credential
+    /// exchange can be retried after a restart without another scan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        device: DeviceProfile,
+        computer_name: String,
+        identifier: Vec<u8>,
+        notify_key: Vec<u8>,
+        cookie: Vec<u8>,
+        status: LoginStatus,
+        credential3: Option<Vec<u8>>,
+        credential4: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        ensure!(
+            !identifier.is_empty() && identifier.len() <= 4096,
+            "invalid login identifier"
+        );
+        ensure!(
+            !notify_key.is_empty() && notify_key.len() <= 1024,
+            "invalid notify key"
+        );
+        Ok(Self {
+            device,
+            computer_name,
+            qr_png: Vec::new(),
+            identifier,
+            notify_key,
+            cookie,
+            status,
+            credential3,
+            credential4,
+        })
     }
 
     /// The link the QR encodes, for terminals that cannot render an image.
@@ -168,6 +202,50 @@ impl LoginAttempt {
         format!(
             "https://login.weixin.qq.com/l/{}",
             base64::engine::general_purpose::STANDARD.encode(&self.identifier)
+        )
+    }
+}
+
+/// An approved-but-not-yet-exchanged login, safe to persist between runs.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingAuth {
+    pub device: DeviceProfile,
+    pub computer_name: String,
+    pub identifier: Vec<u8>,
+    pub notify_key: Vec<u8>,
+    pub cookie: Vec<u8>,
+    pub credential3: Vec<u8>,
+    pub credential4: Vec<u8>,
+    pub long_host: String,
+    pub short_host: String,
+}
+
+impl PendingAuth {
+    /// Capture an approved attempt, if it carries both credentials.
+    pub fn capture(attempt: &LoginAttempt, hosts: (String, String)) -> Option<Self> {
+        Some(Self {
+            device: attempt.device.clone(),
+            computer_name: attempt.computer_name.clone(),
+            identifier: attempt.identifier.clone(),
+            notify_key: attempt.notify_key.clone(),
+            cookie: attempt.cookie.clone(),
+            credential3: attempt.credential3.clone()?,
+            credential4: attempt.credential4.clone()?,
+            long_host: hosts.0,
+            short_host: hosts.1,
+        })
+    }
+
+    pub fn attempt(&self) -> Result<LoginAttempt> {
+        LoginAttempt::restore(
+            self.device.clone(),
+            self.computer_name.clone(),
+            self.identifier.clone(),
+            self.notify_key.clone(),
+            self.cookie.clone(),
+            LoginStatus::Approved,
+            Some(self.credential3.clone()),
+            Some(self.credential4.clone()),
         )
     }
 }
