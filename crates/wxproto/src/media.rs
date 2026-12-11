@@ -25,6 +25,8 @@ use std::time::Duration;
 pub const UPLOAD_CHUNK: usize = 65_536;
 const MAX_CDN_BODY: usize = 2 * 1024 * 1024;
 const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024 - 17;
+/// MAX_RESERVED_FILE_BYTES in the spec: what a reserved file (and a video) may reach.
+const MAX_RESERVED_BYTES: usize = 536_870_912;
 const VOICE_CHUNK: usize = 32_768;
 const MAX_VOICE_BYTES: usize = 456_010;
 
@@ -349,8 +351,19 @@ pub struct Object {
 
 impl Object {
     fn prepare(plain: &[u8], aes_key: [u8; 16]) -> Result<Self> {
+        Self::prepare_within(plain, aes_key, MAX_UPLOAD_BYTES)
+    }
+
+    /// Same, with an explicit ceiling. A file or a video may go up to the reserved
+    /// ceiling; the default stays where it was for the callers that never expected
+    /// anything large.
+    fn prepare_within(plain: &[u8], aes_key: [u8; 16], ceiling: usize) -> Result<Self> {
         ensure!(!plain.is_empty(), "empty media object");
-        ensure!(plain.len() <= MAX_UPLOAD_BYTES, "media object too large");
+        ensure!(
+            plain.len() <= ceiling,
+            "media object too large: {} bytes, ceiling {ceiling}",
+            plain.len()
+        );
         let mut file_key_bytes = random::<16>()?;
         // Keep the file key inside the CDN's `[A-Za-z0-9_-]` alphabet.
         file_key_bytes[0] &= 0x7f;
@@ -736,7 +749,7 @@ pub async fn send_file(
         .to_string();
     let config = cdn_config(client).await?;
     let aes_key = random::<16>()?;
-    let object = Object::prepare(&plain, aes_key)?;
+    let object = Object::prepare_within(&plain, aes_key, MAX_RESERVED_BYTES)?;
     let request = UploadRequest {
         config: &config,
         destination,
@@ -746,19 +759,44 @@ pub async fn send_file(
     };
     let file_id = upload_object(&request, &object, 5, None, None).await?;
 
-    let client_id = crate::crypto::random::<4>()
-        .map(u32::from_le_bytes)?
-        .max(1024);
     let created_at = unix_time()?;
     let aes_key_hex = hex::encode(aes_key);
     let file_md5 = hex::encode(md5(&object.plaintext));
+    let plaintext_bytes = object.plaintext_len as u64;
+
+    // Above the descriptor bound the server wants a reservation first, and the reply's
+    // token and overwrite id go into the descriptor.
+    let mut reservation_fields = None;
+    let needs_reservation = plaintext_bytes > 26_214_400;
+    eprintln!("file {name}: {plaintext_bytes} bytes, reservation={needs_reservation}");
+    if needs_reservation {
+        let progress = format!("{destination}_{created_at}_{}", crate::crypto::random::<4>().map(u32::from_le_bytes)?);
+        let body = wire::reserve_file_request(
+            &state,
+            destination,
+            &progress,
+            &name,
+            &file_md5,
+            plaintext_bytes,
+        )?;
+        let reply = client
+            .rpc(6691, "/cgi-bin/micromsg-bin/sendfileuploadmsg", &body)
+            .await?;
+        let reserved = wire::decode_reservation(&reply)?;
+        reservation_fields = Some((reserved.token, reserved.overwrite_newmsgid));
+        eprintln!("reserved {progress}: token {} chars", reservation_fields.as_ref().unwrap().0.len());
+    }
+    let client_id = crate::crypto::random::<4>()
+        .map(u32::from_le_bytes)?
+        .max(1024);
     let xml = wire::file_appmsg_xml(
         &name,
-        object.plaintext_len as u64,
+        plaintext_bytes,
         &extension,
         &file_md5,
         &file_id,
         &aes_key_hex,
+        reservation_fields.as_ref().map(|(token, id)| (token.as_str(), *id)),
     );
     let body = wire::send_file_request(
         &state,
@@ -767,7 +805,7 @@ pub async fn send_file(
         created_at,
         &xml,
         &file_md5,
-        false,
+        needs_reservation,
     )?;
     let reply = client
         .rpc(222, "/cgi-bin/micromsg-bin/sendappmsg", &body)

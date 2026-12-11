@@ -7,7 +7,7 @@
 [mmtls] finished record opened
 [mmtls] application NOOP opened
 保存的会话已失效（shortlink response has no header terminator），尝试自动续期 / stale, trying secautoauth
-[renew] reply 200 bytes, head [0a, 02, 08, 00, 10, 01, 1a, ad, 01, 08, f8, ac, d1, 91, 01, 12, 42, 08, c9, 05, 12, 3d, 08, 39, 12, 39, 04, c0, b3, 9c, 0e, 17]
+[renew] reply 200 bytes, head [0a, 02, 08, 00, 10, 01, 1a, ad, 01, 08, f8, ac, d1, 91, 01, 12, 42, 08, c9, 05, 12, 3d, 08, 39, 12, 39, 04, 2c, 68, bb, b2, 70]
 uploaded 1/1 chunks
 uploaded 1/1 chunks
 sync: shortlink response has no header terminator（连续第 1 次失败）

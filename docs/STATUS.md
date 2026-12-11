@@ -192,6 +192,21 @@ empty.
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
 
+## Files above 25 MiB used to be unsendable
+
+Found while wiring the reservation: `Object::prepare` guarded the *whole* object at
+`25 MiB - 17`, so a 27 MiB file failed with `media object too large` before any
+request left the machine - and so would a 27 MiB video, since the same guard serves
+them. The ceiling is now a parameter: the spec's `MAX_RESERVED_FILE_BYTES` (512 MiB)
+for files, the old value for everything else, and the voice path keeps its own byte
+check before it.
+
+With that out of the way, a file above the descriptor bound takes the reservation path
+of section 3.5 first - `sendfileuploadmsg`, whose token and `overwrite_newmsgid` go
+into the descriptor with `encryver 0` - and the rehearsal sends a real 27 MiB file
+through it. Whether the *server* wants a reservation at exactly this size is still a
+live question; the spec's bound is what is implemented.
+
 ## A start-up outage no longer ends the session
 
 Pointed at an unreachable service (`--long-host 127.0.0.1` with nothing on :80), the

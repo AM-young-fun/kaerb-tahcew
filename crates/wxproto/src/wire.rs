@@ -697,6 +697,7 @@ pub fn file_appmsg_xml(
     file_md5: &str,
     file_id: &str,
     aes_key_hex: &str,
+    reservation: Option<(&str, u64)>,
 ) -> String {
     fn text(value: &str) -> String {
         let mut out = String::new();
@@ -729,7 +730,16 @@ pub fn file_appmsg_xml(
     xml.push_str(&format!("<fileext>{}</fileext>", text(file_ext)));
     xml.push_str(&format!("<cdnattachurl>{file_id}</cdnattachurl>"));
     xml.push_str(&format!("<aeskey>{aes_key_hex}</aeskey>"));
-    xml.push_str("<encryver>1</encryver></appattach>");
+    // a reserved upload carries its token and the id the message will overwrite, and
+    // reports encryver 0
+    match reservation {
+        None => xml.push_str("<encryver>1</encryver>"),
+        Some((token, overwrite)) => {
+            xml.push_str(&format!("<encryver>0</encryver><overwrite_newmsgid>{overwrite}</overwrite_newmsgid>"));
+            xml.push_str(&format!("<fileuploadtoken>{}</fileuploadtoken>", text(token)));
+        }
+    }
+    xml.push_str("</appattach>");
     xml.push_str("<extinfo></extinfo><sourceusername></sourceusername>");
     xml.push_str("<sourcedisplayname></sourcedisplayname><thumburl></thumburl>");
     xml.push_str(&format!("<md5>{file_md5}</md5>"));
@@ -784,6 +794,62 @@ pub fn send_file_request(
     fields.push(p::uint(10, u64::from(client_id)));
     fields.push(p::uint(11, 2));
     p::message(&fields)
+}
+
+/// `sendfileuploadmsg` (CGI 6691): reserve a slot for a file above the descriptor
+/// bound, which the server will not accept without one.
+pub fn reserve_file_request(
+    state: &AccountState,
+    destination: &str,
+    progress_client_id: &str,
+    file_name: &str,
+    file_md5: &str,
+    plaintext_bytes: u64,
+) -> Result<Vec<u8>> {
+    ensure!(!destination.is_empty() && destination.len() <= 256, "reservation destination");
+    ensure!(progress_client_id.len() >= 4, "progress client id too short");
+    ensure!(plaintext_bytes > 0 && plaintext_bytes <= 536_870_912, "file size out of range");
+    let extension = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_string(),
+        _ => String::new(),
+    };
+    let inner = p::message(&[
+        p::bytes(1, file_name.as_bytes()),
+        p::bytes(2, extension.as_bytes()),
+        p::bytes(3, file_md5.to_ascii_lowercase().as_bytes()),
+        p::uint(4, plaintext_bytes),
+    ])?;
+    p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, destination.as_bytes()),
+        p::bytes(3, progress_client_id.as_bytes()),
+        p::uint(4, 1),
+        p::bytes(5, &inner),
+        p::uint(7, 0),
+        p::uint(12, 0),
+    ])
+}
+
+/// A reservation's reply: the upload token and the id the message will overwrite.
+#[derive(Clone, Debug)]
+pub struct Reservation {
+    pub token: String,
+    pub overwrite_newmsgid: u64,
+}
+
+pub fn decode_reservation(input: &[u8]) -> Result<Reservation> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "file upload reservation returned {code}");
+    let token = String::from_utf8(p::data(&f, 2)?.to_vec())?;
+    ensure!(token.starts_with("v1_"), "reservation token does not start with v1_");
+    ensure!(!token.is_empty() && token.len() <= 16_384, "reservation token length");
+    let overwrite_newmsgid = p::scalar(&f, 3)?;
+    ensure!(overwrite_newmsgid != 0, "reservation has no overwrite_newmsgid");
+    Ok(Reservation {
+        token,
+        overwrite_newmsgid,
+    })
 }
 
 /// What a `sendappmsg` reply says.
@@ -1627,7 +1693,7 @@ mod tests {
 
     #[test]
     fn file_appmsg_and_request_shapes() {
-        let xml = file_appmsg_xml("a b&c.txt", 1234, "txt", "dead", "file-id", "aes");
+        let xml = file_appmsg_xml("a b&c.txt", 1234, "txt", "dead", "file-id", "aes", None);
         assert!(xml.starts_with("<appmsg appid=\"\" sdkver=\"0\">"));
         assert!(xml.contains("<title>a b&amp;c.txt</title>"), "escaped title");
         assert!(xml.contains("<type>6</type>"));
@@ -1639,7 +1705,7 @@ mod tests {
         assert!(xml.contains("<des></des>"));
         assert!(!xml.contains("/>"), "no self-closing tag: {xml}");
         // a control character is dropped from a text node
-        let odd = file_appmsg_xml("a\u{1}b", 1, "x", "m", "i", "k");
+        let odd = file_appmsg_xml("a\u{1}b", 1, "x", "m", "i", "k", None);
         assert!(odd.contains("<title>ab</title>"));
 
         let state = crate::client::test_state();
@@ -1660,6 +1726,52 @@ mod tests {
 
         let big = send_file_request(&state, "peer", 4096, 1, &xml, "m", true).unwrap();
         assert!(p::decode(&big).unwrap().iter().any(|field| field.number == 6));
+    }
+
+    #[test]
+    fn a_reserved_file_says_so_in_both_places() {
+        let xml = file_appmsg_xml("big.bin", 30_000_000, "bin", "m", "i", "k", Some(("v1_abc", 99)));
+        assert!(xml.contains("<encryver>0</encryver>"), "reserved files report encryver 0");
+        assert!(xml.contains("<overwrite_newmsgid>99</overwrite_newmsgid>"));
+        assert!(xml.contains("<fileuploadtoken>v1_abc</fileuploadtoken>"));
+        // and the plain form keeps encryver 1
+        let plain = file_appmsg_xml("small.bin", 1, "bin", "m", "i", "k", None);
+        assert!(plain.contains("<encryver>1</encryver>"));
+        assert!(!plain.contains("overwrite_newmsgid"));
+
+        let state = crate::client::test_state();
+        let body = reserve_file_request(&state, "peer", "peer_1_2", "a.tar.gz", "AB", 30_000_000).unwrap();
+        let f = p::decode(&body).unwrap();
+        assert_eq!(
+            f.iter().map(|field| field.number).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 7, 12]
+        );
+        assert_eq!(p::data(&f, 2).unwrap(), b"peer");
+        assert_eq!(p::data(&f, 3).unwrap(), b"peer_1_2");
+        assert_eq!(p::scalar(&f, 4).unwrap(), 1);
+        let inner = p::decode(p::data(&f, 5).unwrap()).unwrap();
+        assert_eq!(p::data(&inner, 1).unwrap(), b"a.tar.gz");
+        assert_eq!(p::data(&inner, 2).unwrap(), b"gz", "extension after the last dot");
+        assert_eq!(p::data(&inner, 3).unwrap(), b"ab", "md5 lowercased");
+        assert_eq!(p::scalar(&inner, 4).unwrap(), 30_000_000);
+    }
+
+    #[test]
+    fn a_reservation_needs_a_v1_token_and_an_id() {
+        let build = |code: i32, token: &str, id: u64| {
+            p::message(&[
+                p::bytes(1, &p::message(&[p::int32(1, code)]).unwrap()),
+                p::bytes(2, token.as_bytes()),
+                p::uint(3, id),
+            ])
+            .unwrap()
+        };
+        let ok = decode_reservation(&build(0, "v1_abc", 7)).unwrap();
+        assert_eq!(ok.token, "v1_abc");
+        assert_eq!(ok.overwrite_newmsgid, 7);
+        assert!(decode_reservation(&build(0, "abc", 7)).is_err(), "no v1_ prefix");
+        assert!(decode_reservation(&build(0, "v1_abc", 0)).is_err(), "zero id");
+        assert!(decode_reservation(&build(-4, "v1_abc", 7)).is_err(), "non-zero code");
     }
 
     #[test]

@@ -38,6 +38,12 @@ mock: answering cgi 110 path /cgi-bin/micromsg-bin/uploadmsgimg
 mock: answering cgi 551 path /cgi-bin/micromsg-bin/getchatroommemberdetail
 mock: answering cgi 379 path /cgi-bin/micromsg-bin/getcdndns
 mock: answering cgi 222 path /cgi-bin/micromsg-bin/sendappmsg
+mock: answering cgi 379 path /cgi-bin/micromsg-bin/getcdndns
+mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
+mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
+mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
+mock: answering cgi 6691 path /cgi-bin/micromsg-bin/sendfileuploadmsg
+mock: answering cgi 222 path /cgi-bin/micromsg-bin/sendappmsg
 mock: answering cgi 138 path /cgi-bin/micromsg-bin/newsync
 mock: answering cgi 8674 path /cgi-bin/micromsg-bin/contactsync
 mock: answering cgi 15595 path /cgi-bin/micromsg-bin/syncsimplechatroomdata

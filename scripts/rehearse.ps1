@@ -155,6 +155,24 @@ try {
 
 Write-Host ("file receipt: " + $fileReceipt)
 
+# A file above the descriptor bound has to be reserved first: fsutil makes a sparse
+# 27 MiB one cheaply, and the mock answers 6691 with a token.
+$bigReceipt = ""
+try {
+    $big = Join-Path $dir "big.bin"
+    if (Test-Path $big) { Remove-Item $big -Force }
+    & fsutil file createnew $big 28311552 | Out-Null
+    $bigAnswer = Invoke-RestMethod -Method Post "http://127.0.0.1:8767/api/send/file" `
+        -ContentType "application/json" `
+        -Body ('{"to":"wxid_mock_friend","path":"' + $big.Replace("\", "\\") + '"}') -TimeoutSec 120
+    $bigReceipt = $bigAnswer | ConvertTo-Json -Depth 6 -Compress
+} catch {
+    $detail = ""
+    if ($_.ErrorDetails) { $detail = " | " + $_.ErrorDetails.Message }
+    $bigReceipt = "error: " + $_.Exception.Message + $detail
+}
+Write-Host ("big file receipt: " + $bigReceipt.Substring(0, [Math]::Min(120, $bigReceipt.Length)))
+
 Stop-Process -Id $fileServer.Id -Force -ErrorAction SilentlyContinue
 
 Stop-Process -Id $wxapi.Id -Force -ErrorAction SilentlyContinue
@@ -259,13 +277,14 @@ $checks = @{
     "a group text was accepted" = '"to":"2222@chatroom"'
     "a group image was accepted" = '"accepted":true'
     "a file was accepted" = "note.txt"
+    "a big file was reserved and accepted" = "big.bin"
     "the group roster came back" = '"member_count"'
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
 $before = Get-Content (Join-Path $dir "before.out") -Raw
 $beforeErr = Get-Content (Join-Path $dir "before.err") -Raw
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$groupImage`n$roster`n$before`n$beforeErr`n$resumeLine`n$logoutLine`n$fourth`n$fileReceipt"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$groupImage`n$roster`n$before`n$beforeErr`n$resumeLine`n$logoutLine`n$fourth`n$fileReceipt`n$bigReceipt"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

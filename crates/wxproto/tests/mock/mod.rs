@@ -684,6 +684,17 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 138 => sync_reply(mock)?,
                 // sendappmsg: the reply is an acceptance only with a non-zero id,
                 // and it echoes the destination and the client id
+                // sendfileuploadmsg: a v1_ token and a non-zero overwrite id
+                6691 => {
+                    let f = p::decode(&body)?;
+                    let inner = p::decode(p::data(&f, 5)?)?;
+                    let _name = String::from_utf8(p::data(&inner, 1)?.to_vec())?;
+                    p::message(&[
+                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+                        p::bytes(2, b"v1_mock_token_AAAA"),
+                        p::uint(3, 6_500_000),
+                    ])?
+                }
                 222 => {
                     let f = p::decode(&body)?;
                     let client_id = p::scalar(&f, 10)?;
