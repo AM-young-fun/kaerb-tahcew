@@ -1,0 +1,4 @@
+保存的会话已失效（No connection could be made because the target machine actively refused it. (os error 10061)），尝试自动续期 / stale, trying secautoauth
+自动续期失败（unsupported wire type 6），改为向手机推送登录确认 / renewal failed, pushing instead
+pushloginurl 失败 / failed: No connection could be made because the target machine actively refused it. (os error 10061)
+login failed: request a login QR from the WeChat login service: No connection could be made because the target machine actively refused it. (os error 10061)

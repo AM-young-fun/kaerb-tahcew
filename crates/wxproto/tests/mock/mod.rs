@@ -4,7 +4,8 @@
 //! One listener on `127.0.0.1:80` answers both carriers: a first byte of `0x16`
 //! is an MMTLS handshake (long link), a `P` is a plaintext HTTP short link. The
 //! mock speaks the record layer, both envelope modes and the reply payloads for
-//! getloginqrcode / checkloginqrcode / secmanualauth / newsync / newsendmsg.
+//! getloginqrcode / checkloginqrcode / secmanualauth / secautoauth / newsync /
+//! newsendmsg.
 //!
 //! The pinned server secret is overridden via `WXPROTO_PIN_OVERRIDE_PEM`, which
 //! is what lets the mock sign with a key it actually owns.
@@ -68,6 +69,10 @@ pub struct State {
     pub sent_voices: usize,
     pub sent_videos: usize,
     pub heartbeats: usize,
+    pub renewals: usize,
+    /// Set when a renewal succeeded, and the session key it carried forward.
+    pub renewed_ok: bool,
+    pub renewed_key: Vec<u8>,
 }
 
 pub struct Mock {
@@ -469,8 +474,11 @@ pub async fn start(mock: Arc<Mock>) -> Result<(tokio::task::JoinHandle<()>, toki
         let mock = mock.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    // A client closing abruptly surfaces here; the listener has
+                    // to keep serving instead of exiting.
+                    Err(_) => continue,
                 };
                 let mock = mock.clone();
                 tokio::spawn(async move {
@@ -500,8 +508,11 @@ pub async fn start(mock: Arc<Mock>) -> Result<(tokio::task::JoinHandle<()>, toki
         let mock = mock.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = cdn_listener.accept().await else {
-                    return;
+                let (mut stream, _) = match cdn_listener.accept().await {
+                    Ok(pair) => pair,
+                    // A client closing abruptly surfaces here; the listener has
+                    // to keep serving instead of exiting.
+                    Err(_) => continue,
                 };
                 let mock = mock.clone();
                 tokio::spawn(async move {
@@ -529,6 +540,29 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
             let (plain, ctx) = open_prelogin(request, mock)?;
             let reply_plain = match cgi {
                 502 => qr_reply(mock)?,
+                // secautoauth: a renewal that keeps the existing session keys
+                // (mask without bit 1) - the shape a second start of the binary
+                // hits. Like a manual auth it arrives on the *prelogin* envelope,
+                // so it belongs here and not with the authenticated CGIs.
+                763 => {
+                    let mut guard = mock.state.lock().unwrap();
+                    guard.renewals += 1;
+                    guard.renewed_ok = true;
+                    // The renewal keeps the session key; remember it so the
+                    // authenticated calls that follow can be decrypted.
+                    if guard.renewed_key.is_empty() {
+                        guard.renewed_key = guard
+                            .session_key
+                            .clone()
+                            .unwrap_or_else(|| vec![0u8; SESSION_KEY_LEN]);
+                    }
+                    drop(guard);
+                    p::message(&[
+                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+                        p::uint(2, 2),
+                        p::bytes(4, &p::message(&[p::bytes(1, b"wxid_mock_self")])?),
+                    ])?
+                }
                 503 => poll_reply(mock)?,
                 22312 => {
                     mock.state.lock().unwrap().lan_uploads += 1;
@@ -571,13 +605,19 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 path.starts_with("/cgi-bin/micromsg-bin/"),
                 "unexpected path {path}"
             );
-            let session = mock
-                .state
-                .lock()
-                .unwrap()
-                .session_key
-                .clone()
-                .context("authenticated request before a login")?;
+            // A restored session arrives before this mock process has seen a
+            // login, so fall back to the session key it handed out earlier
+            // instead of refusing: that is exactly the second-start case.
+            let session = match mock.state.lock().unwrap().session_key.clone() {
+                Some(key) => key,
+                None => {
+                    ensure!(
+                        mock.state.lock().unwrap().renewed_ok,
+                        "authenticated request before a login"
+                    );
+                    mock.state.lock().unwrap().renewed_key.clone()
+                }
+            };
             ensure!(envelope.encryption == 5, "expected mode 5");
             let decrypted = cbc_decrypt(&envelope.payload, &session)?;
             // the length is of the pre-compression body, so check before inflating
@@ -800,6 +840,11 @@ fn auth_reply(manual_auth: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
             &p::message(&[p::int32(1, 713), p::bytes(2, &p::buffer(&account.public()?))])?,
         ),
         p::bytes(3, &p::buffer(&raw)),
+        // field 4: the auto-auth token, and field 10 the installation identity -
+        // a real login carries both, and they are what make a later start renew
+        // or push instead of asking for another challenge.
+        p::bytes(4, &p::buffer(b"mock-auto-auth-token-32-bytes....")),
+        p::bytes(10, &p::buffer(b"mock-key-info")),
         p::uint(19, 4), // bit 0x4: the session key is CBC-wrapped
     ])?;
     mock.state.lock().unwrap().session_key = Some(session_key);
