@@ -167,6 +167,19 @@ database and an API key it starts, answers `GET /healthz` with
 returns `200 image/png` (3787 bytes), so the whole login hand-off works before a
 phone is involved. Binding an account needs the scan, as with `wxapi`.
 
+Its boundary behaves exactly as documented, checked route by route:
+
+| request | answer |
+| --- | --- |
+| `GET /healthz` with no key | 200 |
+| `GET /v1/sessions` with no key | **401** |
+| `GET /v1/sessions` with a wrong key | 401 |
+| `GET /v1/sessions` with `x-api-key` or `Authorization: Bearer` | 200 |
+| `GET /v1/sessions/{id}/qr.png` with no key | 200 (public, so a page can embed it) |
+| `DELETE /v1/sessions/{id}` without a key | 401 |
+| `DELETE /v1/sessions/{id}` with the key | 204, and the session then answers 404 |
+| `GET /v1/sessions/nope` | 404 |
+
 Not yet checked: the Dockerfile and compose file build (the engine is installed but
 was not running when this was written).
 
