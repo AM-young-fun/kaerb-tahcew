@@ -10,17 +10,29 @@ $ wxapi --state-dir ./state --port 8765
   <QR + login link printed in the console>
   scan it with WeChat once, then:
 
-  GET  /api/status
+  GET  /api/status                      # account, counts, challenge age
+  GET  /api/qr                          # the current challenge, image/png
   GET  /api/chats                       # conversations + unread counts
-  GET  /api/contacts                    # address book
-  POST /api/send/text   {"to":"测试联系人","text":"hi"}
-  POST /api/send/image  {"to":"测试联系人","path":"a.jpg"}
-  POST /api/send/video  {"to":"测试联系人","path":"a.mp4","seconds":3}
-  POST /api/send/voice  {"to":"测试联系人","path":"a.wav"}
+  GET  /api/contacts      ?refresh=1    # address book
+  GET  /api/groups                      # groups only
+  GET  /api/room         ?peer=...      # group roster, owner, admins
+  GET  /api/messages     ?peer=...      # local history
+  POST /api/sync                        # sync now
+  POST /api/selftest                    # re-run the read-only check
+  POST /api/probe/image  {"path":"a.jpg"}          # CDN upload, no message
+  POST /api/send/text    {"to":"测试联系人","text":"hi"}
+  POST /api/send/image   {"to":"测试联系人","path":"a.jpg"}
+  POST /api/send/video   {"to":"测试联系人","path":"a.mp4","seconds":3}
+  POST /api/send/voice   {"to":"测试联系人","path":"a.wav"}
+  POST /api/logout
 ```
 
 `to` accepts a raw username (`wxid_…`, `…@chatroom`) or a display name / remark
-from the address book.
+from the address book. An ambiguous name prints the candidates instead of
+guessing, and an unknown one is a 404 rather than a silent misdelivery.
+
+The challenge is good for about **three minutes** and is replaced automatically,
+so read `login-qr.png` (or `/api/qr`) right before scanning.
 
 ## Why this shape
 
@@ -82,12 +94,21 @@ Live against the real service, from this repo's code (see
 * a real `getloginqrcode` challenge whose QR decodes to
   `http://weixin.qq.com/x/…`.
 
-39 unit tests cover the primitives and every codec's known-answer vectors.
+* the CGI header number is advisory: the service routes on the URL path, so an
+  arbitrary number still reaches the CGI and every reply comes back labelled with
+  the service's own number;
+* `secmanualauth`, `extdeviceuploadlaninfo` and `pushloginurl` parse our requests
+  and answer with a business error when given fabricated credentials, which is
+  how the auth, LAN and saved-device layouts were checked without a scan.
+
+81 tests cover the primitives, every codec's known-answer vectors, an offline
+mock of the whole post-login flow (login, contacts, sync, send, media, groups)
+and the API surface including its routes over real HTTP.
 
 ## Status
 
 [`docs/STATUS.md`](docs/STATUS.md) splits what is live-verified from what is
-only unit-tested, and lists the seven things that each cost a wasted scan.
+only unit-tested, and lists the faults that each cost a wasted scan.
 
 ## Quick start on this machine
 
@@ -126,9 +147,13 @@ must already be SILK.
 
 ## Notes on safety
 
-The account is shared with a real client, so the API is deliberately slow: one
-sync every 8 seconds (20 after a failure), a cached handshake for ~50 minutes,
-and no automatic resend of a call whose outcome is uncertain. Credentials are
+The account is shared with a real client, so the API is deliberately slow: the
+sync cadence is 8–30 s and follows the interval the service itself asks for in a
+heartbeat (8 s for eight polls after a message arrives, 20 s after a failure),
+the handshake is cached for ~50 minutes, the prelogin calls retry once on a
+transport hiccup while the authenticated ones do not - a resent media range could
+duplicate a message - and the credential exchange is retried in place so a scan
+that gets as far as approval is not spent again. Credentials are
 written to `state/account.json` after a first successful login, so the scan is
 needed once.
 
