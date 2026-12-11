@@ -24,6 +24,16 @@ the push stays a fast-forward. Verify afterwards by grepping for the features yo
 expect, not by trusting the merge output: compare subjects with
 `git log --oneline HEAD..origin/main` and `git log --oneline origin/main..HEAD`.
 
+## The release-binary trap
+
+The rehearsal and the smoke both drive `target\release\...`, so `cargo build` alone
+leaves them running yesterday's code. A brand-new route then answers **404** and looks
+like a wiring bug rather than a stale binary - it cost two rounds here.
+
+`scripts\build.ps1` builds release and stops the running server first; `verify-all.ps1`
+calls it unless told `-NoBuild`. Use them, and if you do pass `-NoBuild`, build release
+yourself first.
+
 ## Practical
 
 * The two sessions share `state/` and port 8765, so only one process can hold the
