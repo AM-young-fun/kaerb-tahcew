@@ -263,6 +263,19 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     // to have happened for the explicit send above.
     assert!(mock.state.lock().unwrap().sent_videos >= 1);
 
+    // the on-demand self test is read-only and reports what state it has
+    let before_sends = mock.state.lock().unwrap().sent_text.len();
+    let report = wxapi::selftest(State(app.clone()))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .0;
+    assert!(report["contacts"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        mock.state.lock().unwrap().sent_text.len(),
+        before_sends,
+        "selftest sends nothing"
+    );
+
     // an unknown name is reported, and sends nothing further
     wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None, false).await;
     assert_eq!(mock.state.lock().unwrap().sent_text.len(), sent.len());
@@ -278,6 +291,9 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     let (status, body) = raw(port, "GET", "/", None).await?;
     assert_eq!(status, 200);
     assert!(body.contains("wxapi"));
+
+    let (status, _) = raw(port, "POST", "/api/selftest", None).await?;
+    assert_eq!(status, 200, "selftest is routed");
 
     let (status, _body) = raw(port, "GET", "/api/qr", None).await?;
     assert_eq!(status, 200, "the QR asset is served");
