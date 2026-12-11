@@ -2042,11 +2042,18 @@ pub async fn run_session(
     sync_failures: Arc<std::sync::atomic::AtomicU32>,
     events: tokio::sync::broadcast::Sender<Value>,
 ) -> Result<()> {
+    let mut failures = 0u32;
     loop {
         if let Err(e) = ensure_login(&client, &store, &app_qr, &link_holder, &phase).await {
-            eprintln!("login failed: {e:#}");
-            return Ok(());
+            // Do not give up: a brief outage at start-up (a VPN flap, a DNS hiccup)
+            // used to end the task, leaving the API up but nothing ever polled -
+            // `login_link` stayed null and only a restart helped.
+            failures += 1;
+            eprintln!("login failed ({failures}): {e:#} - retrying in 5s");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
         }
+        failures = 0;
         let account = match client.require_account() {
             Ok(account) => account,
             Err(_) => {

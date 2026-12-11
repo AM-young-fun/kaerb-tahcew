@@ -182,6 +182,17 @@ empty.
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
 
+## A start-up outage no longer ends the session
+
+Pointed at an unreachable service (`--long-host 127.0.0.1` with nothing on :80), the
+process used to print the banner, fail the first `getloginqrcode`, and **end its login
+task** - the API stayed up, `login_link` stayed null, and nothing was ever polled
+again. A VPN flap or a DNS hiccup at start-up was a silent dead session.
+
+It now retries every five seconds, counting the failures in the message, and resets
+the count on success. Verified against the same dead host: three retries in eighteen
+seconds, API answering throughout.
+
 ## What a mistake looks like
 
 Checked live, because a bare status code is not an error message. Every one of these
