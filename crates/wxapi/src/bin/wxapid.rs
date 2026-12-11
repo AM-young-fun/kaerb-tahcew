@@ -282,7 +282,7 @@ impl From<anyhow::Error> for ApiError {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "wxapid" }))
+    Json(json!({ "ok": true, "service": "wxapid", "version": version_label() }))
 }
 
 async fn create_session(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
@@ -787,7 +787,8 @@ const LANDING: &str = r##"<!doctype html>
   :root { color-scheme: dark; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
          background:#0f1115; color:#e6e8ee; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-  .card { width:min(420px,92vw); background:#171a21; border:1px solid #262b36; border-radius:16px; padding:28px; }
+  .card { position:relative; width:min(420px,92vw); background:#171a21; border:1px solid #262b36; border-radius:16px; padding:28px; }
+  .ver { position:absolute; top:12px; right:14px; font-size:12px; color:#6b7385; letter-spacing:.03em; }
   h1 { margin:0 0 6px; font-size:20px; }
   p  { margin:0 0 18px; color:#9aa3b2; font-size:14px; }
   button { width:100%; padding:12px 16px; border:0; border-radius:10px; background:#6d5dfc; color:#fff;
@@ -804,6 +805,7 @@ const LANDING: &str = r##"<!doctype html>
          padding:10px; font-size:13px; color:#9fd0ff; margin-top:8px; }
 </style></head><body>
 <div class="card">
+  <span class="ver">__VERSION__</span>
   <h1>绑定微信</h1>
   <p>用微信扫下面的二维码，手机上点确认。绑定信息保存在服务端的数据库里，只需扫一次。</p>
   <button id="start">开始绑定</button>
@@ -874,8 +876,25 @@ $('copy').onclick = async () => {
 };
 </script></body></html>"##;
 
-async fn landing() -> axum::response::Html<&'static str> {
-    axum::response::Html(LANDING)
+/// `WXAPI_VERSION` > `/version.txt` (baked into the image) > the crate version.
+fn version_label() -> String {
+    if let Ok(value) = std::env::var("WXAPI_VERSION") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    if let Ok(value) = std::fs::read_to_string("/version.txt") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+async fn landing() -> axum::response::Html<String> {
+    axum::response::Html(LANDING.replace("__VERSION__", &version_label()))
 }
 
 /// Create a login session without the API key: this is the page an end user

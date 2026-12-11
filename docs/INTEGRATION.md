@@ -49,6 +49,7 @@ docker run -d --name wxapid \
 | `WXAPI_PORT` | `8080` | 监听端口 |
 | `WXAPI_DB` | `data/wxapi.db` | SQLite 文件路径 |
 | `WXAPI_INCOMING` | `<db 同级>/incoming` | 从 URL 下载的临时媒体落盘处，发送后删除 |
+| `WXAPI_VERSION` | `v<crate version>` | 显示在 `/` 右上角和 `/healthz` 里的版本号；镜像构建时由 CI 传入 tag |
 | `WXAPI_DEVICE_NAME` | 随机 `<Name>'s MacBookPro` | 手机上显示的设备名，整串原样上报，不再拼会话后缀 |
 | `WXAPI_DEVICE_TYPE` | Linux profile | 上报的“设备类型”，改动只影响下一次登录 |
 | `WXAPI_PUBLIC_URL` | 空 | 拼 `qr_url` 用，返回给调用方的绝对地址 |

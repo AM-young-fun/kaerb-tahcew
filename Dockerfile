@@ -25,6 +25,9 @@ RUN touch crates/wxproto/src/lib.rs crates/wxapi/src/lib.rs \
     && cargo build --release -p wxapi --bin wxapid
 
 FROM debian:bookworm-slim
+
+# The version shown on the binding page and in /healthz.
+COPY version.txt /version.txt
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
