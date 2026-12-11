@@ -686,6 +686,150 @@ pub fn decode_chatroom_catalog(input: &[u8]) -> Result<CatalogPage> {
     })
 }
 
+/// The `appmsg` body for a file attachment (spec §4.4).
+///
+/// Empty elements are written open+close rather than self-closing, and text nodes are
+/// XML-escaped with invalid control characters dropped - a file name is user data.
+pub fn file_appmsg_xml(
+    file_name: &str,
+    plaintext_bytes: u64,
+    file_ext: &str,
+    file_md5: &str,
+    file_id: &str,
+    aes_key_hex: &str,
+) -> String {
+    fn text(value: &str) -> String {
+        let mut out = String::new();
+        for c in value.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                c if (c as u32) < 0x20 && c != '\n' && c != '\r' && c != '\t' => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    let mut xml = String::from("<appmsg appid=\"\" sdkver=\"0\">");
+    xml.push_str(&format!("<title>{}</title>", text(file_name)));
+    xml.push_str("<des></des><action></action><type>6</type><showtype>0</showtype>");
+    xml.push_str("<soundtype>0</soundtype><mediatagname></mediatagname>");
+    xml.push_str("<messageext></messageext><messageaction></messageaction>");
+    xml.push_str("<content></content><contentattr>0</contentattr><url></url>");
+    xml.push_str("<lowurl></lowurl><dataurl></dataurl><lowdataurl></lowdataurl>");
+    xml.push_str("<appattach>");
+    xml.push_str(&format!("<totallen>{plaintext_bytes}</totallen>"));
+    xml.push_str(&format!(
+        "<attachid>@cdn_{file_id}_{aes_key_hex}_1</attachid>"
+    ));
+    xml.push_str("<emoticonmd5></emoticonmd5>");
+    xml.push_str(&format!("<fileext>{}</fileext>", text(file_ext)));
+    xml.push_str(&format!("<cdnattachurl>{file_id}</cdnattachurl>"));
+    xml.push_str(&format!("<aeskey>{aes_key_hex}</aeskey>"));
+    xml.push_str("<encryver>1</encryver></appattach>");
+    xml.push_str("<extinfo></extinfo><sourceusername></sourceusername>");
+    xml.push_str("<sourcedisplayname></sourcedisplayname><thumburl></thumburl>");
+    xml.push_str(&format!("<md5>{file_md5}</md5>"));
+    xml.push_str("<statextstr></statextstr></appmsg>");
+    xml
+}
+
+/// `sendappmsg` (CGI 222): a file descriptor the CDN already holds.
+///
+/// `client_id` travels twice - as the outer number and as the message's MsgSource
+/// string - and the reply echoes it, so a caller can tell "accepted" from "about
+/// someone else's message". Files above the descriptor bound need a reservation and
+/// carry field 6; this builds the smaller form.
+pub fn send_file_request(
+    state: &AccountState,
+    destination: &str,
+    client_id: u32,
+    created_at: u32,
+    content: &str,
+    file_md5: &str,
+    needs_reservation: bool,
+) -> Result<Vec<u8>> {
+    ensure!(client_id >= 1024, "file client id below 1024");
+    ensure!(destination.len() <= 512, "file destination too long");
+    ensure!(created_at > 0, "file created_at must be positive");
+    let source = client_id.to_string();
+    let own = text(&state.own_username, 256, false)?;
+    let peer = text(destination, 512, false)?;
+    let app = p::message(&[
+        p::bytes(1, own),
+        p::bytes(2, &[]),   // AppId
+        p::uint(3, 0),      // SdkVersion
+        p::bytes(4, peer),
+        p::uint(5, 6),      // app-message type: file attachment
+        p::bytes(6, content.as_bytes()),
+        p::uint(7, u64::from(created_at)),
+        p::bytes(8, source.as_bytes()), // MsgSource
+        p::int32(10, 1),
+        p::bytes(13, &[]),
+        p::bytes(14, &[]),
+        p::bytes(15, &[]),
+    ])?;
+    let mut fields = vec![
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, &app),
+        p::bytes(5, file_md5.as_bytes()),
+    ];
+    if needs_reservation {
+        fields.push(p::uint(6, 7)); // big-file selector
+    }
+    fields.push(p::uint(9, 0));
+    fields.push(p::uint(10, u64::from(client_id)));
+    fields.push(p::uint(11, 2));
+    p::message(&fields)
+}
+
+/// What a `sendappmsg` reply says.
+#[derive(Clone, Debug)]
+pub struct FileReceipt {
+    pub accepted: bool,
+    pub server_message_id: Option<String>,
+    pub destination_ok: bool,
+    pub client_id_ok: bool,
+}
+
+pub fn decode_send_file(input: &[u8], destination: &str, client_id: u32) -> Result<FileReceipt> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    let source = client_id.to_string();
+    // fields 2,3,4,6,10,11,13 are optional strings that must be UTF-8; any that equals
+    // the client id is the echo that proves this is our message
+    let mut client_id_ok = false;
+    for number in [2u32, 3, 4, 6, 10, 11, 13] {
+        if let Some(raw) = p::optional_data(&f, number)? {
+            let value = std::str::from_utf8(raw)?.to_string();
+            if value == source {
+                client_id_ok = true;
+            }
+        }
+    }
+    // the reply echoes the destination in one of these
+    let destination_ok = [3u32, 4].iter().any(|number| {
+        p::optional_data(&f, *number)
+            .ok()
+            .flatten()
+            .map(|raw| std::str::from_utf8(raw).ok() == Some(destination))
+            .unwrap_or(false)
+    });
+    let server_message_id = p::optional(&f, 9)?.and_then(|value| match value {
+        p::Value::Varint(id) if *id != 0 => Some(id.to_string()),
+        _ => None,
+    });
+    Ok(FileReceipt {
+        accepted: code == 0 && server_message_id.is_some(),
+        server_message_id,
+        destination_ok,
+        client_id_ok,
+    })
+}
+
 /// Decode a batch of sync commands out of a NewSync reply.
 pub fn decode_sync(input: &[u8], prior: &[u8]) -> Result<SyncBatch> {
     let f = p::decode(input)?;
@@ -1479,6 +1623,67 @@ mod tests {
         // and a reply with neither shape is an error, not a silent 0
         let empty = p::message(&[p::uint(2, 1)]).unwrap();
         assert!(p::base_code(&p::decode(&empty).unwrap()).is_err());
+    }
+
+    #[test]
+    fn file_appmsg_and_request_shapes() {
+        let xml = file_appmsg_xml("a b&c.txt", 1234, "txt", "dead", "file-id", "aes");
+        assert!(xml.starts_with("<appmsg appid=\"\" sdkver=\"0\">"));
+        assert!(xml.contains("<title>a b&amp;c.txt</title>"), "escaped title");
+        assert!(xml.contains("<type>6</type>"));
+        assert!(xml.contains("<totallen>1234</totallen>"));
+        assert!(xml.contains("<attachid>@cdn_file-id_aes_1</attachid>"));
+        assert!(xml.contains("<encryver>1</encryver>"));
+        assert!(xml.ends_with("</appmsg>"));
+        // empty elements are open+close, never self-closing
+        assert!(xml.contains("<des></des>"));
+        assert!(!xml.contains("/>"), "no self-closing tag: {xml}");
+        // a control character is dropped from a text node
+        let odd = file_appmsg_xml("a\u{1}b", 1, "x", "m", "i", "k");
+        assert!(odd.contains("<title>ab</title>"));
+
+        let state = crate::client::test_state();
+        let request =
+            send_file_request(&state, "peer", 4096, 1_700_000_000, &xml, "dead", false).unwrap();
+        let f = p::decode(&request).unwrap();
+        assert_eq!(
+            f.iter().map(|field| field.number).collect::<Vec<_>>(),
+            vec![1, 2, 5, 9, 10, 11],
+            "no field 6 without a reservation"
+        );
+        let app = p::decode(p::data(&f, 2).unwrap()).unwrap();
+        assert_eq!(p::scalar(&app, 5).unwrap(), 6, "app-message type is file");
+        assert_eq!(p::data(&app, 8).unwrap(), b"4096", "client id as text");
+        assert_eq!(p::scalar(&app, 7).unwrap(), 1_700_000_000);
+        assert_eq!(p::scalar(&f, 10).unwrap(), 4096);
+        assert_eq!(p::data(&f, 5).unwrap(), b"dead");
+
+        let big = send_file_request(&state, "peer", 4096, 1, &xml, "m", true).unwrap();
+        assert!(p::decode(&big).unwrap().iter().any(|field| field.number == 6));
+    }
+
+    #[test]
+    fn file_receipt_needs_a_server_id() {
+        let build = |code: i32, id: u64, echo: Option<&str>| {
+            let mut fields = vec![
+                p::bytes(1, &p::message(&[p::int32(1, code)]).unwrap()),
+                p::uint(9, id),
+            ];
+            if let Some(text) = echo {
+                fields.push(p::bytes(3, text.as_bytes()));
+            }
+            p::message(&fields).unwrap()
+        };
+        let ok = decode_send_file(&build(0, 4242, Some("4096")), "peer", 4096).unwrap();
+        assert!(ok.accepted);
+        assert_eq!(ok.server_message_id.as_deref(), Some("4242"));
+        assert!(ok.client_id_ok);
+        // a zero id is not an acceptance
+        let zero = decode_send_file(&build(0, 0, None), "peer", 4096).unwrap();
+        assert!(!zero.accepted);
+        assert!(zero.server_message_id.is_none());
+        let refused = decode_send_file(&build(-5, 4242, None), "peer", 4096).unwrap();
+        assert!(!refused.accepted);
     }
 
     #[test]
