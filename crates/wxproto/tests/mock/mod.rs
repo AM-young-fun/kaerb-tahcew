@@ -607,10 +607,23 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                     };
                     match call {
                         1 => redirect_reply()?,
-                        // The second call is a transient refusal, so the
-                        // client's own retry has to be what saves the login.
+                        // The second call is a transient refusal carrying the
+                        // service's own words - the shape a real refusal has, so
+                        // the client's parser and its retry both get exercised.
                         2 => p::message(&[
-                            p::bytes(1, &p::message(&[p::int32(1, -5)])?),
+                            p::bytes(
+                                1,
+                                &p::message(&[
+                                    p::int32(1, -5),
+                                    p::bytes(
+                                        2,
+                                        &p::message(&[p::bytes(
+                                            1,
+                                            b"<e>\n<ShowType>1</ShowType>\n<Content><![CDATA[mock refusal: retry]]></Content>\n<Action>2</Action>\n</e>",
+                                        )])?,
+                                    ),
+                                ])?,
+                            ),
                             p::uint(2, 0),
                         ])?,
                         _ => auth_reply(&plain, mock)?,
