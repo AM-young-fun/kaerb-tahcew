@@ -1,10 +1,40 @@
-设备名 / device name: Mia's MacBookPro
+设备名 / device name: COMPUTER
 固定机房 / pinned hosts: 127.0.0.1 + 127.0.0.1
-设备标识 / device id: 6c663166…（UnifiedPCLinux x86_64，已随 state 目录固定）
+手机上将显示 / the phone will list this login as: 「COMPUTER」(UnifiedPCLinux x86_64)  —— 想改的话，请在扫码前用 --device-name / --device-type
+设备标识 / device id: 6c326162…（UnifiedPCLinux x86_64，已随 state 目录固定）
 HTTP API: http://127.0.0.1:8769
 发现已保存的登录态 wxid_mock_self / found a saved account, probing it
 自动续期成功，无需扫码 / renewed without a scan: uin=305419896
 -- 只读自检 / read-only self check --
+通讯录：contactsync 一次拿到 1 条
+群目录：新增 1 个群（共 2 条联系人/群）
+联系人明细: 2 个
+名为“张三”的条目: 0
+同步自检: 1 条命令, cursor 8 -> 8 字节, continuation=false, 命令号分布 {51: 1}
+  其中可解析的聊天消息: 0 条
+心跳自检 / heartbeat ok: 服务端建议间隔 240s, selector 7（我们目前每 8s 同步一次）
 -- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
+  CDN 上传自检通过 / probe ok: {"aes_key_hex":"63e093beb842f93fcbaa9f140ddc6523","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
+  SILK 编码自检 / encoder ok: 4230 字节, 1 秒样本, 头部 [02, 23, 21, 53, 49, 4c, 4b, 5f, 56, 33]
+-- 自检结束 / self check done --
+sync: 0 new messages
+sync 已停止（已退出登录）/ sync loop stopped after logout
+已登出，重新开始扫码流程 / logged out, requesting a new challenge
+恢复上一次的二维码（66 秒前）/ resuming the previous challenge
+登录链接 / login link: https://login.weixin.qq.com/l/8zBWE8CzCTNTIzQvVbE8bw==（签发 66 秒前）
+提示：码约 3 分钟有效，失效会自动换新；扫码前重读一次 login-qr.png 最稳。
+手机已确认授权 / approved on the phone
+已扫码，正在换取登录凭证 / approved, exchanging credentials
+登录成功: uin=305419896 账号=wxid_mock_self
+-- 只读自检 / read-only self check --
+通讯录：contactsync 一次拿到 1 条
+群目录：新增 1 个群（共 2 条联系人/群）
+联系人明细: 2 个
+名为“张三”的条目: 0
+同步自检: 1 条命令, cursor 8 -> 8 字节, continuation=false, 命令号分布 {51: 1}
+  其中可解析的聊天消息: 0 条
+心跳自检 / heartbeat ok: 服务端建议间隔 240s, selector 7（我们目前每 8s 同步一次）
+-- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
+  CDN 上传自检通过 / probe ok: {"aes_key_hex":"e031265217cf04081468385c0c34a034","ciphertext_bytes":5824,"endpoints":["127.0.0.1"],"file_id":"@mock-cdn-file","file_md5_hex":"240aac2013c6926b0b6f288f61e544f1","plaintext_bytes":5817,"size":{"height":480,"width":640},"thumb_file_id":"@mock-cdn-file","thumb_plaintext_bytes":2727,"thumbnail":{"height":240,"width":320},"uploaded":true}
   SILK 编码自检 / encoder ok: 4230 字节, 1 秒样本, 头部 [02, 23, 21, 53, 49, 4c, 4b, 5f, 56, 33]
 -- 自检结束 / self check done --

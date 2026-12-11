@@ -181,6 +181,20 @@ $wxapi3 = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
 Start-Sleep -Seconds 18
 $third = Get-Content (Join-Path $dir "third.out") -Raw
 $thirdErr = Get-Content (Join-Path $dir "third.err") -Raw
+# A logout has to leave a working login flow behind: the supervisor must clear the
+# state and start a fresh challenge, otherwise the process sits with a stale link
+# and only a restart can log in again.
+try {
+    Invoke-RestMethod -Method Post "http://127.0.0.1:8769/api/logout" | Out-Null
+} catch {
+    Write-Host ("logout failed: " + $_.Exception.Message)
+}
+Start-Sleep -Seconds 8
+$afterLogout = ""
+try { $afterLogout = (Invoke-RestMethod "http://127.0.0.1:8769/api/status").login_link } catch { }
+$logoutLine = if ($afterLogout) { "LOGOUT OK (a fresh challenge is offered)" } else { "LOGOUT FAIL (no challenge after logout)" }
+Write-Host $logoutLine
+
 Stop-Process -Id $wxapi3.Id -Force -ErrorAction SilentlyContinue
 
 # Only now: the later starts need the mock alive, and pinned.
@@ -201,6 +215,7 @@ $checks = @{
     "the event stream said ready" = "event: ready"
     "the event stream pushed a message" = '"type":"message"'
     "a restart resumed the challenge" = "RESUME OK"
+    "a logout left a working login flow" = "LOGOUT OK"
     "an image sent by url was accepted" = '"accepted":true'
     "a group text was accepted" = '"to":"2222@chatroom"'
     "the group roster came back" = '"member_count"'
@@ -208,7 +223,7 @@ $checks = @{
 }
 Write-Host "`n===== result ====="
 $before = Get-Content (Join-Path $dir "before.out") -Raw
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster`n$before`n$resumeLine"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster`n$before`n$resumeLine`n$logoutLine"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

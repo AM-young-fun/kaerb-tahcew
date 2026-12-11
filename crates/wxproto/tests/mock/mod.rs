@@ -553,23 +553,8 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                 // hits. Like a manual auth it arrives on the *prelogin* envelope,
                 // so it belongs here and not with the authenticated CGIs.
                 763 => {
-                    let mut guard = mock.state.lock().unwrap();
-                    guard.renewals += 1;
-                    guard.renewed_ok = true;
-                    // The renewal keeps the session key; remember it so the
-                    // authenticated calls that follow can be decrypted.
-                    if guard.renewed_key.is_empty() {
-                        guard.renewed_key = guard
-                            .session_key
-                            .clone()
-                            .unwrap_or_else(|| vec![0u8; SESSION_KEY_LEN]);
-                    }
-                    drop(guard);
-                    p::message(&[
-                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
-                        p::uint(2, 2),
-                        p::bytes(4, &p::message(&[p::bytes(1, b"wxid_mock_self")])?),
-                    ])?
+                    mock.state.lock().unwrap().renewals += 1;
+                    renew_reply(&plain, mock)?
                 }
                 503 => poll_reply(mock)?,
                 22312 => {
@@ -874,6 +859,41 @@ fn auth_reply(manual_auth: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
             4,
             &p::message(&[p::bytes(1, OWN_USERNAME.as_bytes())])?,
         ),
+    ])
+}
+
+/// `secautoauth`: unlike a manual auth the ECDH point sits at `f1.rsa.3.2`, and
+/// the reply hands out a *new* session key (mask bit 1) so a caller whose saved key
+/// is stale recovers instead of limping.
+fn renew_reply(plain: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
+    let f = p::decode(plain)?;
+    let rsa = p::decode(p::data(&f, 1)?)?;
+    let ecdh = p::decode(p::data(&rsa, 3)?)?;
+    ensure!(p::scalar(&ecdh, 1)? == 713, "expected P-224");
+    let client_point = p::unbuffer(p::data(&ecdh, 2)?)?;
+
+    let account = Ecdh::generate_for(Curve::P224)?;
+    let secret = account.derive(&client_point)?;
+    let session_key = random::<SESSION_KEY_LEN>()?.to_vec();
+    let raw = cbc_encrypt(&session_key, &md5(&secret))?;
+    let auth = p::message(&[
+        p::uint(1, u64::from(UIN)),
+        p::bytes(
+            2,
+            &p::message(&[p::int32(1, 713), p::bytes(2, &p::buffer(&account.public()?))])?,
+        ),
+        p::bytes(3, &p::buffer(&raw)),
+        p::bytes(4, &p::buffer(b"mock-auto-auth-token-32-bytes....")),
+        p::bytes(10, &p::buffer(b"mock-key-info")),
+        p::uint(19, 4),
+    ])?;
+    mock.state.lock().unwrap().session_key = Some(session_key);
+
+    p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::uint(2, 1), // key section present: adopt the fresh session key
+        p::bytes(3, &auth),
+        p::bytes(4, &p::message(&[p::bytes(1, b"wxid_mock_self")])?),
     ])
 }
 

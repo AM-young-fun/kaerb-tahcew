@@ -7,10 +7,20 @@
 [mmtls] finished record opened
 [mmtls] application NOOP opened
 保存的会话已失效（shortlink response has no header terminator），尝试自动续期 / stale, trying secautoauth
-[renew] reply 24 bytes, head [0a, 02, 08, 00, 10, 02, 22, 10, 0a, 0e, 77, 78, 69, 64, 5f, 6d, 6f, 63, 6b, 5f, 73, 65, 6c, 66]
-contactsync 失败（shortlink response has no header terminator），回退到 initcontact 遍历
-通讯录自检失败 / contacts: shortlink response has no header terminator
-同步自检失败 / sync: shortlink response has no header terminator
-心跳自检失败 / heartbeat failed: shortlink response has no header terminator
-  CDN 上传自检失败 / probe failed: shortlink response has no header terminator
-sync: shortlink response has no header terminator（连续第 1 次失败）
+[renew] reply 200 bytes, head [0a, 02, 08, 00, 10, 01, 1a, ad, 01, 08, f8, ac, d1, 91, 01, 12, 42, 08, c9, 05, 12, 3d, 08, 39, 12, 39, 04, 6a, 3c, ef, 0e, be]
+uploaded 1/1 chunks
+uploaded 1/1 chunks
+sync: not logged in（连续第 1 次失败）
+[mmtls] ClientHello sent (226 bytes)
+[mmtls] ServerHello: key_id=5 region=1 version=5 point_len=65
+[mmtls] handshake keys derived
+[mmtls] signature record opened, sig=70 bytes
+[mmtls] server signature verified
+[mmtls] 1 ticket(s)
+[mmtls] finished record opened
+[mmtls] application NOOP opened
+[login] auth reply: 222 字节, 顶层字段 [1, 2, 3, 4], 密钥段 mask=Some("Varint(1)"), 密钥信息 0 字节
+[login]   AuthSect 字段 [1, 2, 3, 4, 10, 19], 其中字段 19=Some("Varint(4)")（0x4 表示会话密钥被包了）
+[login] 本地 P-224 公钥 57 字节
+uploaded 1/1 chunks
+uploaded 1/1 chunks
