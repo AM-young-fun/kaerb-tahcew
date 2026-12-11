@@ -1103,6 +1103,15 @@ fn serve_lan(listener: tokio::net::TcpListener) {
                 .rpc(8674, "/cgi-bin/micromsg-bin/contactsync", &request)
                 .await?;
             let batch = wire::decode_contact_sync(&reply)?;
+        if std::env::var_os("WXPROTO_DEBUG_CONTACT").is_some() {
+            eprintln!(
+                "contactsync page {page}: {} entries, commands {:?}, cursor {} bytes, flags {:?}",
+                batch.entries.len(),
+                batch.entries.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+                batch.cursor.len(),
+                batch.continue_flags
+            );
+        }
             if page == 0 {
                 notify = batch.continue_flags.first().copied().unwrap_or(0);
             }
