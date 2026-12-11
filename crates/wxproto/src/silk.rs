@@ -5,11 +5,14 @@
 //! can be turned into one, and reports the duration the message must advertise.
 
 use anyhow::{ensure, Result};
+#[cfg(not(feature = "voice-silk"))]
+use anyhow::bail;
 use std::path::Path;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const FRAME_SAMPLES: usize = 320;
 const MAX_SAMPLES: usize = 60 * SAMPLE_RATE as usize;
+#[cfg(feature = "voice-silk")]
 const MAX_BYTES: usize = 512 * 1024;
 
 #[cfg(feature = "voice-silk")]
@@ -29,7 +32,8 @@ pub fn is_silk(input: &[u8]) -> bool {
 }
 
 /// Encode mono 16-bit PCM at 16 kHz into a SILK voice note.
-#[cfg_attr(feature = "voice-silk", allow(unsafe_code))]
+#[cfg(feature = "voice-silk")]
+#[allow(unsafe_code)] // one call into the vendored C encoder
 pub fn encode_pcm(pcm: &[i16]) -> Result<Vec<u8>> {
     ensure!(!pcm.is_empty() && pcm.len() <= MAX_SAMPLES, "voice length out of range");
     let mut out = vec![0u8; MAX_BYTES];

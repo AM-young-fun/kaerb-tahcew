@@ -134,6 +134,21 @@ scripts\run.ps1 -Media a.jpg    # likewise, but probe the CDN then send one imag
 On Linux, `cargo build --release` and `wxapi --verify` directly; the scripts only
 exist to set up the Windows-gnu toolchain.
 
+## Building without the SILK C encoder
+
+`cargo check -p wxproto --no-default-features` used to fail: the feature-on
+`encode_pcm` was never `#[cfg]`-gated, so with the feature off it collided with the
+fallback, called an `extern` that was not declared, and reached for a `bail!` that was
+not imported. Fixed, and now checked two ways:
+
+    cargo check -p wxproto --no-default-features
+    cargo check -p wxproto --target x86_64-unknown-linux-gnu --no-default-features
+
+The second is the useful one for the stated target: it type-checks the whole
+protocol crate for Linux without a Linux linker or C compiler, since that
+configuration has no C left in it. The only Linux piece it does not cover is the
+vendored SILK build (and `libsqlite3-sys` / `ring`), which need a Linux `cc`.
+
 ## Remaining assumptions
 
 * The two CGI numbering tables (legacy id in the mm header, modern id in the
