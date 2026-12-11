@@ -179,8 +179,8 @@ struct CachedTicket {
 }
 
 struct Inner {
-    long_host: String,
-    short_host: String,
+    long_host: Mutex<String>,
+    short_host: Mutex<String>,
     timeout: Duration,
     ticket: Mutex<Option<CachedTicket>>,
     account: Mutex<Option<AccountState>>,
@@ -200,8 +200,8 @@ impl Client {
     pub fn new(timeout: Duration) -> Self {
         Self {
             inner: Arc::new(Inner {
-                long_host: DEFAULT_LONG_HOST.into(),
-                short_host: DEFAULT_SHORT_HOST.into(),
+                long_host: Mutex::new(DEFAULT_LONG_HOST.into()),
+                short_host: Mutex::new(DEFAULT_SHORT_HOST.into()),
                 timeout,
                 ticket: Mutex::new(None),
                 account: Mutex::new(None),
@@ -227,6 +227,36 @@ impl Client {
             .ok_or_else(|| anyhow::anyhow!("not logged in"))
     }
 
+    pub fn hosts(&self) -> (String, String) {
+        (
+            self.inner.long_host.lock().unwrap().clone(),
+            self.inner.short_host.lock().unwrap().clone(),
+        )
+    }
+
+    /// Adopt the IDC pair the login service redirected us to. The cached
+    /// handshake belongs to the old host, so it is dropped.
+    pub fn set_hosts(&self, long_host: &str, short_host: &str) -> Result<()> {
+        ensure!(
+            mmtls::validate_host(long_host) && mmtls::validate_host(short_host),
+            "invalid redirected host"
+        );
+        *self.inner.long_host.lock().unwrap() = long_host.to_string();
+        *self.inner.short_host.lock().unwrap() = short_host.to_string();
+        self.invalidate_ticket();
+        if let Some(account) = self.inner.account.lock().unwrap().as_mut() {
+            account.long_host = long_host.to_string();
+            account.short_host = short_host.to_string();
+        }
+        Ok(())
+    }
+
+    /// Start directly on a chosen pair instead of the default one.
+    pub fn with_hosts(self, long_host: &str, short_host: &str) -> Result<Self> {
+        self.set_hosts(long_host, short_host)?;
+        Ok(self)
+    }
+
     fn set_cookie(&self, cookie: Vec<u8>) {
         if let Some(state) = self.inner.account.lock().unwrap().as_mut() {
             state.cookie = cookie;
@@ -235,7 +265,7 @@ impl Client {
 
     /// Handshake (or reuse a ticket) and return a short-link session.
     async fn short_session(&self) -> Result<ShortSession> {
-        let host = self.inner.long_host.clone();
+        let host = self.inner.long_host.lock().unwrap().clone();
         if let Some(short) = self.cached_ticket(&host) {
             return Ok(short);
         }
@@ -279,13 +309,8 @@ impl Client {
         let profile = profile_for_region(region)?;
         let prepared = Prelogin::prepare(plain, &profile, &[])?;
         let packet = prelogin_packet(&prepared, cgi, profile.version, cookie)?;
-        let reply = mmtls::short_exchange(
-            &short,
-            &self.inner.short_host,
-            path,
-            &packet,
-            self.inner.timeout,
-        )
+        let short_host = self.inner.short_host.lock().unwrap().clone();
+        let reply = mmtls::short_exchange(&short, &short_host, path, &packet, self.inner.timeout)
         .await?;
         let envelope = split(&reply)?;
         check_envelope(&envelope)?;
@@ -413,22 +438,43 @@ impl Client {
             &inner.public()?,
             &[],
         )?;
-        let (reply, cookie) = self
-            .prelogin(
-                252,
-                "/cgi-bin/micromsg-bin/secmanualauth",
-                &request,
-                &attempt.cookie,
-            )
-            .await?;
-        let fields = p::decode(&reply)?;
-        let code = p::base_code(&fields)?;
-        ensure!(code == 0, "account authentication returned {code}");
-        let account = reduce_auth(&reply, &inner, &attempt.device, &cookie)?;
-        account.validate()?;
-        *self.inner.account.lock().unwrap() = Some(account.clone());
-        attempt.status = LoginStatus::Approved;
-        Ok(account)
+
+        // The login service answers -301 when this network should talk to a
+        // different IDC. It also hands back the host pair to use and a new
+        // cookie; the credential exchange must then be repeated once.
+        let mut cookie = attempt.cookie.clone();
+        for redirected in 0..=1 {
+            let (reply, next_cookie) = self
+                .prelogin(
+                    252,
+                    "/cgi-bin/micromsg-bin/secmanualauth",
+                    &request,
+                    &cookie,
+                )
+                .await?;
+            let fields = p::decode(&reply)?;
+            let code = p::base_code(&fields)?;
+            if code == -301 && redirected == 0 {
+                let (long_host, short_host) = redirect(&fields)?;
+                eprintln!("登录服务要求切换机房 / redirecting to {long_host} + {short_host}");
+                self.set_hosts(&long_host, &short_host)?;
+                if !next_cookie.is_empty() {
+                    cookie = next_cookie;
+                }
+                continue;
+            }
+            if code != 0 {
+                eprintln!("secmanualauth returned {code}");
+            }
+            ensure!(code == 0, "account authentication returned {code}");
+            let (long_host, short_host) = self.hosts();
+            let account = reduce_auth(&reply, &inner, &attempt.device, &cookie, &long_host, &short_host)?;
+            account.validate()?;
+            *self.inner.account.lock().unwrap() = Some(account.clone());
+            attempt.status = LoginStatus::Approved;
+            return Ok(account);
+        }
+        anyhow::bail!("native authentication redirect limit reached")
     }
 
     // ------------------------------------------------------------------ read
@@ -546,7 +592,14 @@ impl Client {
     }
 }
 
-fn reduce_auth(plain: &[u8], inner: &Ecdh, device: &DeviceProfile, cookie: &[u8]) -> Result<AccountState> {
+fn reduce_auth(
+    plain: &[u8],
+    inner: &Ecdh,
+    device: &DeviceProfile,
+    cookie: &[u8],
+    long_host: &str,
+    short_host: &str,
+) -> Result<AccountState> {
     let f = p::decode(plain)?;
     ensure!(p::base_code(&f)? == 0, "rejected auth response");
     let mask = u32::try_from(p::scalar(&f, 2)?)?;
@@ -579,11 +632,52 @@ fn reduce_auth(plain: &[u8], inner: &Ecdh, device: &DeviceProfile, cookie: &[u8]
         request_key,
         response_key,
         key_info,
-        long_host: DEFAULT_LONG_HOST.into(),
-        short_host: DEFAULT_SHORT_HOST.into(),
+        long_host: long_host.to_string(),
+        short_host: short_host.to_string(),
     };
     state.validate()?;
     Ok(state)
+}
+
+/// Read the `-301` redirect: field 5 is a network record whose field 1 holds
+/// `{1: source host, 2: replacement host}` entries.
+fn redirect(fields: &[p::Field]) -> Result<(String, String)> {
+    let network = p::decode(p::data(fields, 5)?)?;
+    let hosts = p::decode(p::data(&network, 1)?)?;
+    let mut pairs = Vec::new();
+    for field in hosts.iter().filter(|f| f.number == 2) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail_redirect("invalid redirect entry")?;
+            unreachable!()
+        };
+        let item = p::decode(raw)?;
+        let source = std::str::from_utf8(p::data(&item, 1)?)?.to_string();
+        let target = std::str::from_utf8(p::data(&item, 2)?)?.to_string();
+        pairs.push((source, target));
+    }
+    let pick = |wanted: &str, hint: &str| -> Result<String> {
+        if let Some((_, target)) = pairs.iter().find(|(source, _)| source == wanted) {
+            ensure!(mmtls::validate_host(target), "unsupported redirect target");
+            return Ok(target.clone());
+        }
+        if let Some((_, target)) = pairs
+            .iter()
+            .find(|(source, target)| source.contains(hint) && mmtls::validate_host(target))
+        {
+            return Ok(target.clone());
+        }
+        for (source, target) in &pairs {
+            eprintln!("  redirect offered: {source} -> {target}");
+        }
+        anyhow::bail!("no redirect mapping for {wanted}")
+    };
+    let long_host = pick(DEFAULT_LONG_HOST, "long")?;
+    let short_host = pick(DEFAULT_SHORT_HOST, "short")?;
+    Ok((long_host, short_host))
+}
+
+fn bail_redirect(message: &str) -> Result<()> {
+    anyhow::bail!("{message}")
 }
 
 #[cfg(test)]
