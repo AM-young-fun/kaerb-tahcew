@@ -1,11 +1,12 @@
 # Status — what is done, what is proven, what is not
 
-**Last full verification: 2026-12-11 01:18**, on this commit. 81 tests pass
-(summed from the suites' own `test result: ok. N passed` lines), the plugin is
-clean, the rehearsal is 21 of 21 against a real release binary, the three live
-probes still behave as their claims say, and `wxapid` was smoke-tested with its
-auth boundary checked route by route. Nothing below is a claim older than that
-unless it says so.
+
+**Last full verification: 2026-12-11 02:07**, on this commit. 81 tests pass
+(summed from the suites' own `test result: ok. N passed` lines), clippy is clean,
+the `wxapi` rehearsal is 21 of 21 against a real release binary, the `wxapid`
+smoke is 19 of 19 on a scratch database, the three live probes still behave
+as their claims say, and `wxapid`'s auth boundary is checked route by route.
+Nothing below is a claim older than that unless it says so.
 
 Honest split, because "tests pass" and "the server accepted it" are different
 claims. Everything below is from this session on this machine.
