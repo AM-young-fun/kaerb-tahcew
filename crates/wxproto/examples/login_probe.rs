@@ -88,5 +88,61 @@ async fn main() -> Result<()> {
         }
         Err(e) => println!("654 pushloginurl -> transport error: {e:#}"),
     }
+    // --- 22312: the LAN risk challenge, the one login-path request that has
+    // never been touched live. A fabricated identifier is enough to prove the
+    // path exists and that our field layout parses; the answer is meaningless.
+    let identifier = random::<20>()?;
+    let request = wire::lan_request(
+        &device,
+        &identifier,
+        &[("192.168.1.10".to_string(), 8080)],
+    )?;
+    match client
+        .prelogin_probe(
+            22312,
+            "/cgi-bin/micromsg-bin/extdeviceuploadlaninfo",
+            &request,
+            &[],
+        )
+        .await
+    {
+        Ok((reply, _)) => {
+            println!("22312 extdeviceuploadlaninfo -> reply {} bytes", reply.len());
+            describe("22312", &reply);
+            match wire::decode_lan(&reply) {
+                Ok(token) => println!("22312: decode_lan -> {token:?} (empty is right for a fabricated identifier)"),
+                Err(e) => println!("22312: decode_lan FAILED: {e:#}"),
+            }
+        }
+        Err(e) => println!("22312 extdeviceuploadlaninfo -> transport error: {e:#}"),
+    }
+
+    // --- 282: logout, sent with a fabricated account so the path is known
+    // before a shutdown ever relies on it.
+    let account = wxproto::client::AccountState {
+        device: device.clone(),
+        uin: 0x1122_3344,
+        own_username: "probe-self".to_string(),
+        cookie: Vec::new(),
+        session_key: vec![0u8; 16],
+        request_key: Vec::new(),
+        response_key: Vec::new(),
+        auto_auth_key: Vec::new(),
+        key_info: Vec::new(),
+        long_host: wxproto::DEFAULT_LONG_HOST.to_string(),
+        short_host: wxproto::DEFAULT_SHORT_HOST.to_string(),
+    };
+    let request = wire::logout_request(&account)?;
+    match client
+        .prelogin_probe(282, "/cgi-bin/micromsg-bin/logout", &request, &[])
+        .await
+    {
+        Ok((reply, _)) => {
+            println!("282 logout -> reply {} bytes", reply.len());
+            describe("282", &reply);
+        }
+        Err(e) => println!("282 logout -> transport error: {e:#}"),
+    }
+
     Ok(())
 }
