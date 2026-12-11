@@ -1575,6 +1575,43 @@ fn synthesized_voice(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// After the sends: sync once more and look for our own message in the chat
+/// list. A receipt proves the request was accepted; this proves the conversation
+/// actually carries it, which is the round trip the user cares about.
+async fn confirm_round_trip(
+    client: &Client,
+    state: &Arc<Mutex<LocalState>>,
+    store: &AccountStore,
+    target: &str,
+    sent_text: &str,
+) {
+    let cursor = state.lock().unwrap().cursor.clone();
+    match client.sync_all(&cursor, 4).await {
+        Ok((messages, cursor)) => {
+            let mut guard = state.lock().unwrap();
+            guard.ingest(&messages);
+            guard.cursor = cursor;
+            guard.persist(store);
+            let row = guard.chats.iter().find(|c| c.peer == target).map(|c| {
+                (c.unread, c.last_text.clone(), c.is_group)
+            });
+            drop(guard);
+            match row {
+                Some((unread, last, is_group)) => println!(
+                    "闭环确认 / round trip: 会话里已有该对象 (unread={unread}, is_group={is_group}, last={last:?}){}",
+                    if last.contains(sent_text.trim()) || sent_text.trim().is_empty() {
+                        ""
+                    } else {
+                        "（末条还不是我们刚发的，服务端可能稍后回传）"
+                    }
+                ),
+                None => println!("闭环确认 / round trip: 会话列表里还没有 {target}（服务端可能稍后回传）"),
+            }
+        }
+        Err(e) => eprintln!("闭环确认失败 / round trip sync failed: {e:#}"),
+    }
+}
+
 /// Run the ordered walkthrough automatically once logged in: read-only self
 /// check, then exactly one text to `contact`, then optionally one image.
 /// Nothing else is touched, so a group is never reached by surprise.
@@ -1681,7 +1718,8 @@ pub async fn verify(
             Ok(report) => println!("probe:\n{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
             Err(e) => {
                 println!("!! probe 失败，跳过图片发送 / probe failed: {e:#}");
-                println!("===== 验收结束 / done =====");
+                confirm_round_trip(client, state, store, &target, &text).await;
+    println!("===== 验收结束 / done =====");
                 return;
             }
         }
@@ -1691,6 +1729,7 @@ pub async fn verify(
             Err(e) => println!("!! 图片发送失败 / image failed: {e:#}"),
         }
     }
+    confirm_round_trip(client, state, store, &target, &text).await;
     println!("===== 验收结束 / done =====");
 }
 
