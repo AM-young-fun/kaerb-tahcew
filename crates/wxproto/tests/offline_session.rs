@@ -57,6 +57,8 @@ struct State {
     poll_calls: usize,
     sync_calls: usize,
     cdn_auth_key: Vec<u8>,
+    auth_calls: usize,
+    lan_uploads: usize,
     /// What the mock saw the client send, for the test to assert on.
     sent_text: Vec<String>,
 }
@@ -461,12 +463,32 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
     eprintln!("mock: answering cgi {cgi} path {path}");
     match cgi {
         // prelogin envelope, mode 12
-        502 | 503 | 252 => {
+        502 | 503 | 252 | 22312 => {
             let (plain, ctx) = open_prelogin(request, mock)?;
             let reply_plain = match cgi {
                 502 => qr_reply(mock)?,
                 503 => poll_reply(mock)?,
-                _ => auth_reply(&plain, mock)?,
+                22312 => {
+                    mock.state.lock().unwrap().lan_uploads += 1;
+                    p::message(&[
+                        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+                        p::bytes(2, b"mock-lan-token"),
+                    ])?
+                }
+                _ => {
+                    // the first credential exchange asks the client to switch
+                    // IDC, exactly like the real service did
+                    let call = {
+                        let mut state = mock.state.lock().unwrap();
+                        state.auth_calls += 1;
+                        state.auth_calls
+                    };
+                    if call == 1 {
+                        redirect_reply()?
+                    } else {
+                        auth_reply(&plain, mock)?
+                    }
+                }
             };
             build_prelogin_reply(cgi, &reply_plain, &ctx, &envelope.cookie, mock)
         }
@@ -627,15 +649,27 @@ fn qr_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
 }
 
 fn poll_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
-    let (status, notify_key, call) = {
+    let (status, notify_key, call, lan) = {
         let mut state = mock.state.lock().unwrap();
         state.poll_calls += 1;
         let call = state.poll_calls;
-        // first poll stays pending, the second is approved
-        let status = if call < 2 { 0u64 } else { 2 };
-        (status, state.notify_key.clone(), call)
+        // the first poll is a LAN risk challenge, the second stays pending, the
+        // third is approved
+        let (status, lan) = match call {
+            1 => (0u64, true),
+            2 => (0, false),
+            _ => (2, false),
+        };
+        (status, state.notify_key.clone(), call, lan)
     };
     let mut notify = vec![p::uint(2, status)];
+    if lan {
+        // risk extension: {17: SKBuffer{1: {1: 11}}}
+        notify.push(p::bytes(
+            17,
+            &p::buffer(&p::message(&[p::uint(1, 11)])?),
+        ));
+    }
     if status == 2 {
         notify.push(p::bytes(3, &[0xAAu8; 40]));
         notify.push(p::bytes(4, &[0xBBu8; 40]));
@@ -817,6 +851,21 @@ fn voice_ack(request: &[u8]) -> Result<Vec<u8>> {
 }
 
 
+/// The `-301` answer: field 5 carries the host-pair map to follow.
+fn redirect_reply() -> Result<Vec<u8>> {
+    let pair = |from: &str, to: &str| -> Result<Vec<u8>> {
+        p::message(&[p::bytes(1, from.as_bytes()), p::bytes(2, to.as_bytes())])
+    };
+    let hosts = p::message(&[
+        p::bytes(2, &pair("long.weixin.qq.com", "127.0.0.1")?),
+        p::bytes(2, &pair("short.weixin.qq.com", "127.0.0.1")?),
+    ])?;
+    p::message(&[
+        p::bytes(1, &p::message(&[p::int32(1, -301)])?),
+        p::bytes(5, &p::message(&[p::bytes(1, &hosts)])?),
+    ])
+}
+
 /// A `ModContact` blob: identity, nickname, remark, flags and type.
 fn mod_contact(username: &str, nickname: &str, remark: &str) -> Result<Vec<u8>> {
     p::message(&[
@@ -993,7 +1042,13 @@ async fn offline_session_against_the_mock() -> Result<()> {
     assert_eq!(attempt.status(), wxproto::LoginStatus::Pending);
     assert!(!attempt.identifier.is_empty());
 
-    // 2. pending, then the phone approves
+    // 2. the server opens with a LAN risk challenge: it is neither approval nor
+    //    a scan, so the reported status stays Pending
+    assert_eq!(
+        client.poll_login(&mut attempt).await?,
+        wxproto::LoginStatus::Pending
+    );
+    assert!(attempt.credential3.is_none());
     assert_eq!(
         client.poll_login(&mut attempt).await?,
         wxproto::LoginStatus::Pending
@@ -1002,9 +1057,21 @@ async fn offline_session_against_the_mock() -> Result<()> {
         client.poll_login(&mut attempt).await?,
         wxproto::LoginStatus::Approved
     );
+    assert_eq!(
+        mock.state.lock().unwrap().lan_uploads,
+        1,
+        "the LAN challenge should have been answered exactly once"
+    );
 
-    // 3. credential exchange, including the P-224 session-key unwrap
+    // 3. credential exchange: the first attempt is redirected (-301) and the
+    //    retry carries the same request bytes, then the P-224 unwrap
     let account = client.complete_login(&mut attempt).await?;
+    assert_eq!(
+        mock.state.lock().unwrap().auth_calls,
+        2,
+        "the redirect should have caused exactly one retry"
+    );
+    assert_eq!(client.hosts().0, "127.0.0.1");
     assert_eq!(account.uin, UIN);
     assert_eq!(account.own_username, OWN_USERNAME);
     assert_eq!(account.session_key.len(), SESSION_KEY_LEN);

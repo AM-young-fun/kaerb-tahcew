@@ -561,7 +561,15 @@ impl Client {
             }
             attempt.credential3 = None;
             attempt.credential4 = None;
-            attempt.status = LoginStatus::Scanned;
+            // The challenge is not itself a scan, so report what the status
+            // really says: claiming Scanned before the phone ever scanned also
+            // armed the sticky rule below and hid the difference.
+            attempt.status = match response.status {
+                Some(1) => LoginStatus::Scanned,
+                Some(0) => LoginStatus::Pending,
+                // a challenge alongside approval: still waiting on the proof
+                _ => LoginStatus::Scanned,
+            };
             return Ok(attempt.status);
         }
 
