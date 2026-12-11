@@ -668,6 +668,42 @@ impl Client {
 
     // ------------------------------------------------------------------ read
 
+    /// Start a QR-less login: the service pushes a confirmation to the phone.
+    /// Needs a previously saved account for its token and identity.
+    pub async fn start_push_login(&self, computer_name: &str) -> Result<LoginAttempt> {
+        let state = self.require_account()?;
+        ensure!(
+            !state.auto_auth_key.is_empty(),
+            "no saved auto-auth token to push with"
+        );
+        let public_key = crate::crypto::generate_rsa_1024_public_pem()?;
+        let request = wire::push_login(
+            &state.device,
+            &state.own_username,
+            &state.auto_auth_key,
+            &public_key,
+        )?;
+        let (reply, cookie) = self
+            .prelogin(
+                654,
+                "/cgi-bin/micromsg-bin/pushloginurl",
+                &request,
+                &state.cookie,
+            )
+            .await?;
+        let (identifier, notify_key) = wire::decode_push(&reply)?;
+        LoginAttempt::restore(
+            state.device.clone(),
+            computer_name.to_string(),
+            identifier,
+            notify_key,
+            cookie,
+            LoginStatus::Pending,
+            None,
+            None,
+        )
+    }
+
     /// Renew a saved session with `secautoauth`; no phone needed. Returns the
     /// refreshed account, which the caller must persist.
     pub async fn renew(&self, computer_name: &str) -> Result<AccountState> {

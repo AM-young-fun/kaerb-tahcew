@@ -241,9 +241,71 @@ async fn ensure_login(
                                     );
                                     return Ok(());
                                 }
-                                Err(e) => eprintln!(
-                                    "自动续期失败，需要重新扫码 / renewal failed: {e:#}"
-                                ),
+                                Err(e) => {
+                                    eprintln!(
+                                        "自动续期失败（{e:#}），改为向手机推送登录确认 / renewal failed, pushing instead"
+                                    );
+                                    // A push login needs no QR image: the phone gets a
+                                    // confirmation prompt. Only reachable once an
+                                    // account has been saved at least once.
+                                    match client.start_push_login("wxapi").await {
+                                        Ok(mut attempt) => {
+                                            println!(
+                                                "已向手机推送登录确认，无需扫码 / pushed a confirmation to the phone"
+                                            );
+                                            let deadline = std::time::Instant::now()
+                                                + Duration::from_secs(180);
+                                            let mut approved = false;
+                                            while std::time::Instant::now() < deadline {
+                                                match client.poll_login(&mut attempt).await {
+                                                    Ok(LoginStatus::Approved) => {
+                                                        approved = true;
+                                                        break;
+                                                    }
+                                                    Ok(LoginStatus::Scanned) => {
+                                                        println!("手机已确认 / confirmed on the phone");
+                                                        std::thread::sleep(
+                                                            Duration::from_millis(1200),
+                                                        );
+                                                    }
+                                                    Ok(LoginStatus::Rejected
+                                                    | LoginStatus::Expired) => break,
+                                                    Ok(LoginStatus::Pending) => std::thread::sleep(
+                                                        Duration::from_millis(2000),
+                                                    ),
+                                                    Err(err) => {
+                                                        eprintln!("push poll: {err:#}");
+                                                        std::thread::sleep(
+                                                            Duration::from_millis(2000),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            if approved {
+                                                match client.complete_login(&mut attempt).await {
+                                                    Ok(account) => {
+                                                        let _ = store.save_account(&account);
+                                                        println!(
+                                                            "推送登录成功 / push login succeeded: uin={} 账号={}",
+                                                            account.uin, account.own_username
+                                                        );
+                                                        return Ok(());
+                                                    }
+                                                    Err(err) => eprintln!(
+                                                        "推送登录换凭证失败 / push exchange failed: {err:#}"
+                                                    ),
+                                                }
+                                            } else {
+                                                eprintln!(
+                                                    "推送确认超时，回退到扫码 / push login timed out, falling back"
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!("pushloginurl 失败 / failed: {err:#}")
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
