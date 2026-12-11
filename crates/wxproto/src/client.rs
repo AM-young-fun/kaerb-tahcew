@@ -34,6 +34,28 @@ pub const CLIENT_VERSION: i32 = -227271398;
 /// The profile the client advertises: a Linux desktop build.
 pub const DEVICE_TYPE: &str = "UnifiedPCLinux x86_64";
 
+/// What the client reports as its 设备类型. `DEVICE_TYPE` stays the default;
+/// a binary may set this once at startup to present another platform profile.
+/// The choice is baked into `AccountState`, so only a fresh login adopts it.
+static DEVICE_TYPE_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_default_device_type(device_type: &str) -> Result<()> {
+    let device_type = device_type.trim();
+    ensure!(
+        !device_type.is_empty() && device_type.len() <= 1024 && !device_type.contains('\0'),
+        "invalid device type {device_type:?}"
+    );
+    let _ = DEVICE_TYPE_OVERRIDE.set(device_type.to_string());
+    Ok(())
+}
+
+pub fn default_device_type() -> String {
+    DEVICE_TYPE_OVERRIDE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| DEVICE_TYPE.to_string())
+}
+
 const SHORT_LINK_REUSE: Duration = Duration::from_secs(50 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,7 +73,7 @@ impl DeviceProfile {
         let id = format!("l{}", hex::encode(bytes)).into_bytes()[..16].to_vec();
         let profile = Self {
             device_id: id,
-            device_type: DEVICE_TYPE.to_string(),
+            device_type: default_device_type(),
             client_version: CLIENT_VERSION,
         };
         profile.validate()?;
@@ -968,6 +990,13 @@ impl Client {
             );
             e
         })
+    }
+
+    /// Drop the in-memory account without telling the service, for when the
+    /// session is already gone or the caller is shutting down anyway.
+    pub fn forget_account(&self) {
+        *self.inner.account.lock().unwrap() = None;
+        self.invalidate_ticket();
     }
 
     pub async fn logout(&self) -> Result<()> {
