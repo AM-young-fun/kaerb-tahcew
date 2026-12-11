@@ -182,6 +182,22 @@ empty.
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
 
+## What a mistake looks like
+
+Checked live, because a bare status code is not an error message. Every one of these
+is a code *and* a sentence someone can act on:
+
+| mistake | answer |
+| --- | --- |
+| malformed JSON body | `400 Failed to parse the request body as JSON: …` |
+| a body missing a field | `422 Failed to deserialize … missing field \`text\`` |
+| a non-numeric `limit` | `400 Failed to deserialize query string: limit: invalid digit` |
+| a recipient that resolves to nothing | `404 no contact matches "nobody"; call GET /api/contacts?refresh=1 first` |
+| an authed call before a scan | `502 not logged in` |
+
+The recipient one is the shape worth copying: it names the input, and says which call
+would fix it.
+
 ## How far the Linux claim is verified here
 
 The target is Linux, and this machine is Windows. What was actually done, in order
