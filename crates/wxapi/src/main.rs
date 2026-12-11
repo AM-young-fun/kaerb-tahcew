@@ -588,6 +588,11 @@ struct Cli {
     port: u16,
     long_host: Option<String>,
     short_host: Option<String>,
+    /// After login: read-only self check, then one text to `contact`.
+    verify: bool,
+    contact: String,
+    /// After the text: probe the CDN upload and send this image too.
+    media: Option<String>,
 }
 
 fn parse_cli() -> Cli {
@@ -595,6 +600,9 @@ fn parse_cli() -> Cli {
     let mut port = 8765u16;
     let mut long_host = None;
     let mut short_host = None;
+    let mut verify = false;
+    let mut contact = "张三".to_string();
+    let mut media = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -615,9 +623,22 @@ fn parse_cli() -> Cli {
                 short_host = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--verify" => {
+                verify = true;
+                i += 1;
+            }
+            "--contact" if i + 1 < args.len() => {
+                contact = args[i + 1].clone();
+                i += 2;
+            }
+            "--media" if i + 1 < args.len() => {
+                media = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--help" | "-h" => {
                 println!(
-                    "wxapi [--state-dir DIR] [--port PORT] [--long-host H] [--short-host H]"
+                    "wxapi [--state-dir DIR] [--port PORT] [--long-host H] [--short-host H]\n\
+                     \t[--verify] [--contact NAME] [--media IMAGE]"
                 );
                 std::process::exit(0);
             }
@@ -632,6 +653,9 @@ fn parse_cli() -> Cli {
         port,
         long_host,
         short_host,
+        verify,
+        contact,
+        media,
     }
 }
 
@@ -675,6 +699,7 @@ async fn main() -> Result<()> {
 
     let own = client.account().map(|a| a.own_username).unwrap_or_default();
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
+    let verify_cfg = (cli.verify, cli.contact.clone(), cli.media.clone());
     let qr_png = Arc::new(Mutex::new(None::<Vec<u8>>));
     let login_link = Arc::new(Mutex::new(None::<String>));
     let app = App {
@@ -706,7 +731,11 @@ async fn main() -> Result<()> {
                 eprintln!("cannot save credentials: {e:#}");
             }
             *state.lock().unwrap() = LocalState::load(&store, &account.own_username);
-            self_check(&client, &state, &store).await;
+            if verify_cfg.0 {
+                verify(&client, &state, &store, &verify_cfg.1, verify_cfg.2.as_deref()).await;
+            } else {
+                self_check(&client, &state, &store).await;
+            }
             sync_loop(client, state, store).await;
         });
     }
@@ -739,8 +768,18 @@ async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &Acc
     match client.contact_identities(64).await {
         Ok(identities) => {
             println!("通讯录身份: {} 个", identities.len());
+            // `getcontact` takes at most two identities per call, so a large
+            // address book is hundreds of tiny requests. Pace them slightly:
+            // this account is shared with the official client.
             let mut contacts = Vec::new();
-            for chunk in identities.chunks(2) {
+            let total = identities.len();
+            for (index, chunk) in identities.chunks(2).enumerate() {
+                if index > 0 {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                if index % 50 == 0 && index > 0 {
+                    println!("  通讯录 {}/{} …", index * 2, total);
+                }
                 if let Ok(records) = client.lookup_contacts(&chunk.to_vec()).await {
                     for record in records {
                         contacts.push(wxproto::media::StoredContact {
@@ -776,6 +815,66 @@ async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &Acc
         Err(e) => eprintln!("同步自检失败 / sync: {e:#}"),
     }
     println!("-- 自检结束 / self check done --");
+}
+
+/// Run the ordered walkthrough automatically once logged in: read-only self
+/// check, then exactly one text to `contact`, then optionally one image.
+/// Nothing else is touched, so a group is never reached by surprise.
+async fn verify(
+    client: &Client,
+    state: &Arc<Mutex<LocalState>>,
+    store: &AccountStore,
+    contact: &str,
+    media_path: Option<&str>,
+) {
+    println!("\n===== 自动验收 / automated verification =====");
+    self_check(client, state, store).await;
+
+    let target = { state.lock().unwrap().resolve(contact) };
+    let Some(target) = target else {
+        println!(
+            "!! 通讯录里没找到 {:?}，先不发消息 / no contact matched, sending nothing",
+            contact
+        );
+        return;
+    };
+    println!("目标联系人 / target: {} ({})", contact, target);
+
+    let text = format!("[wxapi] 原生协议客户端已连通 ({})", wire_time());
+    match client.send_text(&target, &text).await {
+        Ok(receipt) if receipt.accepted => println!(
+            "文本已发送并确认 / text accepted: id={:?} dest_ok={} client_id_ok={}",
+            receipt.server_message_id, receipt.destination_matches, receipt.client_id_matches
+        ),
+        Ok(receipt) => println!("!! 文本被拒 / text rejected: {receipt:?}"),
+        Err(e) => println!("!! 文本发送失败 / text failed: {e:#}"),
+    }
+
+    if let Some(path) = media_path {
+        let path = std::path::PathBuf::from(path);
+        println!("-- CDN 上传 probe（不发消息）/ upload probe --");
+        match media::probe_image(client, &target, &path).await {
+            Ok(report) => println!("probe:\n{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+            Err(e) => {
+                println!("!! probe 失败，跳过图片发送 / probe failed: {e:#}");
+                println!("===== 验收结束 / done =====");
+                return;
+            }
+        }
+        println!("-- 真发图片 / sending the image --");
+        match media::send_image(client, &target, &path).await {
+            Ok(outcome) => println!("图片已发送并确认 / image accepted: {outcome:?}"),
+            Err(e) => println!("!! 图片发送失败 / image failed: {e:#}"),
+        }
+    }
+    println!("===== 验收结束 / done =====");
+}
+
+fn wire_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// One gentle sync, then a deliberately slow poller: the account is shared with
