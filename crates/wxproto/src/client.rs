@@ -458,10 +458,18 @@ impl Client {
         .await?;
         let envelope = split(&reply)?;
         check_envelope(&envelope)?;
-        ensure!(
-            envelope.cgi == u64::from(cgi) && envelope.encryption == 12,
-            "unexpected prelogin response policy"
-        );
+        // The number in the header is advisory: the service routes on the URL
+        // path (verified live - sending an arbitrary number still reaches the
+        // CGI) and answers with its *own* canonical number for that path. So a
+        // differing number is information, not a failure. The mode still must
+        // match, since that is what the payload is encrypted with.
+        if envelope.cgi != u64::from(cgi) {
+            eprintln!(
+                "[cgi] 请求 {cgi} 的回包标为 {}（服务端按路径分发，编号为顾问性质）",
+                envelope.cgi
+            );
+        }
+        ensure!(envelope.encryption == 12, "unexpected prelogin response policy");
         let cookie = envelope.cookie.clone();
         Ok((prepared.decrypt_reply(&envelope.payload)?, cookie))
     }
@@ -719,6 +727,18 @@ impl Client {
 
     /// Renew a saved session with `secautoauth`; no phone needed. Returns the
     /// refreshed account, which the caller must persist.
+    /// Send a hand-built CGI request over the short link, with no account state
+    /// needed. Handy for probing what the service does with a header field.
+    pub async fn prelogin_probe(
+        &self,
+        cgi: u16,
+        path: &str,
+        plain: &[u8],
+        cookie: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.prelogin(cgi, path, plain, cookie).await
+    }
+
     pub async fn renew(&self, computer_name: &str) -> Result<AccountState> {
         let previous = self.require_account()?;
         ensure!(

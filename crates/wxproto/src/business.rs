@@ -539,10 +539,16 @@ impl AuthenticatedPacket {
     pub fn decode_reply(&self, input: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         let envelope = split(input)?;
         check_envelope(&envelope)?;
+        // As on the prelogin path: the service answers with its own canonical
+        // number for the path, which need not be the one we put in the header.
+        if envelope.cgi != u64::from(self.cgi) {
+            eprintln!(
+                "[cgi] 请求 {} 的回包标为 {}（服务端按路径分发）",
+                self.cgi, envelope.cgi
+            );
+        }
         ensure!(
-            envelope.cgi == u64::from(self.cgi)
-                && envelope.encryption == self.mode
-                && [1, 2].contains(&envelope.compression),
+            envelope.encryption == self.mode && [1, 2].contains(&envelope.compression),
             "unsupported authenticated response policy"
         );
         let body = if self.mode == 13 {
@@ -768,6 +774,20 @@ mod tests {
                 reply_pack(0, 522, plain.len(), 2, want_mode, &[], &body).unwrap();
             let (got, _) = prepared.decode_reply(&reply).unwrap();
             assert_eq!(got, plain);
+
+            // The service answers with its *own* canonical number for the path
+            // (verified live: a request labelled 999 comes back labelled 502),
+            // so a differing number must still decode rather than be rejected.
+            let relabelled =
+                reply_pack(0, 502, plain.len(), 2, want_mode, &[], &body).unwrap();
+            let (got, _) = prepared.decode_reply(&relabelled).unwrap();
+            assert_eq!(got, plain);
+
+            // but the mode still has to match: that is the encryption policy
+            let wrong_mode = if want_mode == 13 { 5 } else { 13 };
+            let mismatched =
+                reply_pack(0, 522, plain.len(), 2, wrong_mode, &[], &body).unwrap();
+            assert!(prepared.decode_reply(&mismatched).is_err());
         }
     }
 }
