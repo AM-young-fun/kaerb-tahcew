@@ -237,9 +237,13 @@ image on `ubuntu-latest`, and its builder stage runs
 dependencies included (the vendored SILK, `libsqlite3-sys`, `ring`), is compiled on
 Linux on every push, and every run so far is green.
 
-So: Linux *building* is verified by CI. What remains is *running* it there - which
-needs a Linux box and a scan, not another compiler. The local cross-check above stays
-useful as the fast, offline version of the same question.
+So: Linux *building* is verified by CI, and so is *starting*: the workflow loads the
+image it just built, runs it with an API key, and polls `/healthz` until it answers
+(the step is called "the image starts and answers", and it passes). What remains for
+Linux is a real account on a real box - which needs a scan, not a compiler.
+
+The local cross-check above stays useful as the fast, offline version of the same
+question.
 
 ## `wxapid` smoke-tested against the live service
 
