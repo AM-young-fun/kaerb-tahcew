@@ -221,8 +221,10 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     let body = wxapi::probe_image(
         State(app.clone()),
         Json(wxapi::ProbeBody {
-            path: image.display().to_string(),
+            path: Some(image.display().to_string()),
+            url: None,
             to: Some(FRIEND.to_string()),
+            keep: false,
         }),
     )
     .await
@@ -236,9 +238,11 @@ async fn handlers_work_against_the_mock() -> Result<()> {
         State(app.clone()),
         Json(wxapi::MediaBody {
             to: FRIEND.to_string(),
-            path: image.display().to_string(),
+            path: Some(image.display().to_string()),
+            url: None,
             seconds: None,
             duration_ms: None,
+            keep: false,
         }),
     )
     .await

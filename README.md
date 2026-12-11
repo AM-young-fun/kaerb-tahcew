@@ -19,6 +19,7 @@ $ wxapi --state-dir ./state --port 8765
   GET  /api/messages     ?peer=...      # local history
   POST /api/sync                        # sync now
   POST /api/selftest                    # re-run the read-only check
+  GET  /api/events                      # SSE: one event per stored message
   POST /api/probe/image  {"path":"a.jpg"}          # CDN upload, no message
   POST /api/send/text    {"to":"张三","text":"hi"}
   POST /api/send/image   {"to":"张三","path":"a.jpg"}
@@ -26,6 +27,11 @@ $ wxapi --state-dir ./state --port 8765
   POST /api/send/voice   {"to":"张三","path":"a.wav"}
   POST /api/logout
 ```
+
+Every media endpoint takes either `"path"` (a local file) or `"url"` (fetched
+into `<state-dir>/incoming/` first and deleted after the send unless
+`"keep": true`). `GET /api/events` is a text/event-stream of what the sync loop
+stores: a `ready` event on connect, then one `message` event per message.
 
 `to` accepts a raw username (`wxid_…`, `…@chatroom`) or a display name / remark
 from the address book. An ambiguous name prints the candidates instead of
