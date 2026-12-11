@@ -235,6 +235,18 @@ Its boundary behaves exactly as documented, checked route by route:
 | `GET …/chats` or `…/contacts` before a scan | 200 with what the session has (nothing yet) |
 | `POST …/send/text` before a scan | 502 - a clear refusal, not a 500 |
 
+### The daemon layer, audited for the bugs found elsewhere
+
+`tenant.rs`, `db.rs` and `wxapid.rs` were read with the checklist that the earlier
+bugs came from, and came out clean: no silent write failure (the database makes its
+parent directory, unlike the old store), no swallowed `Result` on a state write, the
+`.unwrap()`s are all mutex locks in non-poisoning paths, and the only
+Windows-specific variable is `APPDATA`, for a path that has Linux fallbacks.
+
+The smoke covers the list route too, which nothing had exercised - and my first
+assertion for it was wrong (the route answers `{"sessions":[…]}` rather than a bare
+array), which is the kind of thing only running it tells you.
+
 ### The image: reviewed, not yet built
 
 Docker is installed here but its engine answers 500 on every endpoint and API

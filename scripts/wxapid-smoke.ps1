@@ -65,6 +65,12 @@ try {
     $sid = $created.session_id
     $results["a session returns a login link"] = [bool]($created.login_link -like "https://*")
     $results["its status is pending"] = (Invoke-RestMethod "$base/v1/sessions/$sid" -Headers $key -TimeoutSec 15).status -eq "pending"
+
+    # the list route, which nothing had exercised: the new session has to be in it
+    # the list is an object with a `sessions` array, not a bare one
+    $list = Invoke-RestMethod "$base/v1/sessions" -Headers $key -TimeoutSec 15
+    $ids = @($list.sessions | ForEach-Object { $_.session_id })
+    $results["the session list contains it"] = $ids -contains $sid
     $results["qr.png is public and is a png"] = (StatusOf "Get" "$base/v1/sessions/$sid/qr.png" @{}) -eq 200
 
     # An unbound session is what a caller pokes before anyone scans. The reads
