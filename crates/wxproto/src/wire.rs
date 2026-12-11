@@ -1075,6 +1075,10 @@ pub struct RoomRoster {
     pub version: u32,
     pub members: Vec<String>,
     pub display_names: Vec<Option<String>>,
+    pub owner: Option<String>,
+    pub admins: Vec<String>,
+    /// Field 8 non-zero means "replace the administrator list", not a count.
+    pub replace_admins: bool,
 }
 
 pub fn room_request(state: &AccountState, room_id: &str, version: u32) -> Result<Vec<u8>> {
@@ -1090,26 +1094,86 @@ pub fn decode_room(input: &[u8], room_id: &str) -> Result<RoomRoster> {
     let f = p::decode(input)?;
     let code = p::base_code(&f)?;
     ensure!(code == 0, "room service returned {code}");
+    // Field 2 echoes the room id and must match.
+    if let Some(echoed) = p::optional_data(&f, 2)? {
+        let echoed = raw_text(echoed)?;
+        ensure!(
+            echoed.is_empty() || echoed == room_id,
+            "room reply is for {echoed:?}, not {room_id:?}"
+        );
+    }
     let version = u32::try_from(p::scalar(&f, 3)?)?;
-    let member_data = p::decode(p::data(&f, 4)?)?;
+
+    // Field 7 is the *full* identity list and field 6 its declared count; field
+    // 4's members are a delta, so taking field 4 alone returns a partial roster
+    // whenever the delta only carries the changed members.
     let mut members = Vec::new();
     let mut display_names = Vec::new();
     let mut seen = HashSet::new();
+    let mut full_ids = 0usize;
+    for field in f.iter().filter(|f| f.number == 7) {
+        let p::Value::Bytes(raw) = &field.value else {
+            continue;
+        };
+        let username = raw_text(&p::stringish(raw)?)?;
+        full_ids += 1;
+        ensure!(!username.is_empty(), "empty full member id");
+        if seen.insert(username.clone()) {
+            members.push(username);
+            display_names.push(None);
+        }
+    }
+    if let Some(p::Value::Varint(count)) = p::optional(&f, 6)? {
+        ensure!(
+            *count == full_ids as u64,
+            "room reply declares {count} full members but lists {full_ids}"
+        );
+    }
+
+    // The delta: names, and a display name for each member it does cover.
+    let member_data = p::decode(p::data(&f, 4)?)?;
     for field in member_data.iter().filter(|f| f.number == 2) {
         let p::Value::Bytes(raw) = &field.value else {
             bail!("invalid member field");
         };
         let m = p::decode(raw)?;
         let username = raw_text(p::data(&m, 1)?)?;
-        ensure!(!username.is_empty() && seen.insert(username.clone()), "bad member");
-        display_names.push(p::optional_data(&m, 3)?.map(raw_text).transpose()?);
-        members.push(username);
+        ensure!(!username.is_empty(), "empty member");
+        let display = p::optional_data(&m, 3)?.map(raw_text).transpose()?;
+        match members.iter().position(|m| *m == username) {
+            Some(index) => display_names[index] = display,
+            None => {
+                ensure!(seen.insert(username.clone()), "duplicate member {username}");
+                members.push(username);
+                display_names.push(display);
+            }
+        }
     }
+
+    // Administrators; an empty name is a sentinel and is skipped.
+    let mut admins = Vec::new();
+    for field in f.iter().filter(|f| f.number == 9) {
+        let p::Value::Bytes(raw) = &field.value else {
+            continue;
+        };
+        let name = raw_text(&p::stringish(raw)?)?;
+        if !name.is_empty() && !admins.contains(&name) {
+            admins.push(name);
+        }
+    }
+    let replace_admins = matches!(p::optional(&f, 8)?, Some(p::Value::Varint(v)) if *v != 0);
+
     Ok(RoomRoster {
         room_id: room_id.to_string(),
         version,
         members,
         display_names,
+        owner: p::optional_data(&f, 5)?
+            .map(raw_text)
+            .transpose()?
+            .filter(|owner| !owner.is_empty()),
+        admins,
+        replace_admins,
     })
 }
 
@@ -1269,6 +1333,69 @@ mod tests {
         // and a reply with neither shape is an error, not a silent 0
         let empty = p::message(&[p::uint(2, 1)]).unwrap();
         assert!(p::base_code(&p::decode(&empty).unwrap()).is_err());
+    }
+
+    #[test]
+    fn room_reply_reads_the_full_list_and_checks_the_echo() {
+        // The spec's hand-built fixture: ret 0, version 7, an empty delta, no
+        // full list. A roster of nobody is still a valid answer.
+        let fixture = hex::decode("0a02080018072202080 0".replace(' ', "")).unwrap();
+        let roster = decode_room(&fixture, "1@chatroom").unwrap();
+        assert_eq!(roster.version, 7);
+        assert!(roster.members.is_empty());
+
+        let member = |user: &str, display: &str| {
+            p::message(&[p::bytes(1, user.as_bytes()), p::bytes(3, display.as_bytes())]).unwrap()
+        };
+        let full = |user: &str| p::bytes(1, user.as_bytes());
+        let reply = p::message(&[
+            p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+            p::bytes(2, b"1@chatroom"),
+            p::uint(3, 9),
+            p::bytes(
+                4,
+                &p::message(&[
+                    p::uint(1, 1),
+                    p::bytes(2, &member("delta@wechat", "被改过名")),
+                ])
+                .unwrap(),
+            ),
+            p::uint(6, 2),
+            p::bytes(7, &full("a@wechat")),
+            p::bytes(7, &full("b@wechat")),
+            p::uint(8, 1),
+            p::bytes(9, &full("a@wechat")),
+            p::bytes(9, &full("")),
+        ])
+        .unwrap();
+        let roster = decode_room(&reply, "1@chatroom").unwrap();
+        // the full list comes first, then the delta's new member with its name
+        assert_eq!(roster.members, vec!["a@wechat", "b@wechat", "delta@wechat"]);
+        assert_eq!(roster.display_names[2].as_deref(), Some("被改过名"));
+        assert_eq!(roster.admins, vec!["a@wechat"]);
+        assert!(roster.replace_admins);
+        assert_eq!(roster.version, 9);
+
+        // a declared count that disagrees is caught
+        let wrong = p::message(&[
+            p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+            p::uint(3, 1),
+            p::bytes(4, &p::message(&[p::uint(1, 0)]).unwrap()),
+            p::uint(6, 5),
+            p::bytes(7, &full("a@wechat")),
+        ])
+        .unwrap();
+        assert!(decode_room(&wrong, "1@chatroom").is_err());
+
+        // and a reply for another room is refused
+        let other = p::message(&[
+            p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+            p::bytes(2, b"2@chatroom"),
+            p::uint(3, 1),
+            p::bytes(4, &p::message(&[p::uint(1, 0)]).unwrap()),
+        ])
+        .unwrap();
+        assert!(decode_room(&other, "1@chatroom").is_err());
     }
 
     #[test]
