@@ -1,6 +1,6 @@
 ﻿# Run the API server: console QR login, then the automated walkthrough.
 #
-#   scripts\run.ps1                    scan, then read-only self check + one text
+#   scripts\run.ps1                    scan, then read-only self check + four messages
 #   scripts\run.ps1 -Port 9000         a different port
 #   scripts\run.ps1 -Media a.jpg       also probe the CDN and send one image
 #   scripts\run.ps1 -Contact Somebody  a different first-contact test target

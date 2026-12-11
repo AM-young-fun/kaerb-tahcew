@@ -178,7 +178,7 @@ only unit-tested, and lists the faults that each cost a wasted scan.
 
 `powershell
 scripts
-un.ps1                 # build, scan, read-only self check + one text to 张三
+run.ps1                 # build, scan, self check, then four messages to 张三
 scripts
 un.ps1 -NoBuild        # reuse the binary
 scriptsuild.ps1               # just build (stops a running server first)

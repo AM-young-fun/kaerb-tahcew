@@ -127,7 +127,7 @@ literal field order or rule:
 ## How to run
 
 ```powershell
-scripts\run.ps1                 # build, print the QR, scan, then self check + one text
+scripts\run.ps1                 # build, print the QR, scan, then self check + four messages
 scripts\run.ps1 -Media a.jpg    # likewise, but probe the CDN then send one image
 ```
 
