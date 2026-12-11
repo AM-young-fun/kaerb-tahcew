@@ -118,6 +118,8 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     );
     assert!(body.get("challenge_age_seconds").is_some());
     assert!(body.get("pending_auth").is_some());
+    assert!(body.get("last_sync_age_seconds").is_some());
+    assert!(body.get("sync_failures").is_some());
 
     // contacts come from the address book and land in the local state
     let body = wxapi::contacts(

@@ -34,6 +34,8 @@ guessing.
   "login_phase": "pending",
   "pending_auth": false,
   "challenge_age_seconds": 42,
+  "last_sync_age_seconds": null,
+  "sync_failures": 0,
   "device_name": "…"
 }
 ```

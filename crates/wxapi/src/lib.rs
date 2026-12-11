@@ -55,6 +55,10 @@ pub struct App {
     /// What the phone has done so far: "pending", "scanned", "approved". Lets a
     /// caller tell "not scanned yet" from "waiting for you to confirm".
     pub login_phase: Arc<Mutex<Option<&'static str>>>,
+    /// Unix seconds of the last successful sync, and how many have failed in a
+    /// row. A long-running process needs a way to say "the session is alive".
+    pub last_sync: Arc<std::sync::atomic::AtomicU64>,
+    pub sync_failures: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl App {
@@ -67,6 +71,8 @@ impl App {
             login_link: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             login_phase: Arc::new(Mutex::new(None)),
+            last_sync: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            sync_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
 }
@@ -732,6 +738,12 @@ pub async fn logout(State(app): State<App>) -> Json<Value> {
 
 pub async fn status(State(app): State<App>) -> Json<Value> {
     let account = app.client.account();
+    let last_at = app.last_sync.load(std::sync::atomic::Ordering::Relaxed);
+    let last_sync_age: Value = if last_at == 0 {
+        Value::Null
+    } else {
+        json!(wire_time().saturating_sub(last_at))
+    };
     let state = app.state.lock().unwrap().clone();
     Json(json!({
         "logged_in": account.is_some(),
@@ -742,6 +754,8 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "sync_cursor_bytes": state.cursor.len(),
         "login_link": app.login_link.lock().unwrap().clone(),
         "login_phase": *app.login_phase.lock().unwrap(),
+        "last_sync_age_seconds": last_sync_age,
+        "sync_failures": app.sync_failures.load(std::sync::atomic::Ordering::Relaxed),
         // An approved-but-unexchanged login on disk: a restart finishes it with
         // no new scan, so it is worth seeing from outside.
         "pending_auth": app.store.load_pending().is_some(),
@@ -1383,6 +1397,8 @@ pub async fn main() -> Result<()> {
     let login_link = Arc::new(Mutex::new(None::<String>));
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let login_phase: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+    let last_sync = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sync_failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let app = App {
         client: client.clone(),
         store: store.clone(),
@@ -1391,6 +1407,8 @@ pub async fn main() -> Result<()> {
         login_link: login_link.clone(),
         shutdown: shutdown.clone(),
         login_phase: login_phase.clone(),
+        last_sync: last_sync.clone(),
+        sync_failures: sync_failures.clone(),
     };
 
     // Watch the state dir as well, so a session another copy of this binary
@@ -1420,6 +1438,8 @@ pub async fn main() -> Result<()> {
                 login_phase,
                 shutdown,
                 verify_cfg,
+                last_sync,
+                sync_failures,
             )
             .await
             {
@@ -1841,6 +1861,8 @@ pub async fn run_session(
     phase: Arc<Mutex<Option<&'static str>>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     verify_cfg: (bool, String, Option<String>, bool),
+    last_sync: Arc<std::sync::atomic::AtomicU64>,
+    sync_failures: Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<()> {
     loop {
         if let Err(e) = ensure_login(&client, &store, &app_qr, &link_holder, &phase).await {
@@ -1877,7 +1899,15 @@ pub async fn run_session(
         } else {
             self_check(&client, &state, &store).await;
         }
-        sync_loop(client.clone(), state.clone(), store.clone(), shutdown.clone()).await;
+        sync_loop(
+            client.clone(),
+            state.clone(),
+            store.clone(),
+            shutdown.clone(),
+            last_sync.clone(),
+            sync_failures.clone(),
+        )
+        .await;
 
         // The sync loop only returns on shutdown, i.e. on a logout. Start over:
         // the account and the challenge are already gone, so `ensure_login` mints
@@ -1938,6 +1968,8 @@ async fn sync_loop(
     state: Arc<Mutex<LocalState>>,
     store: AccountStore,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    last_sync: Arc<std::sync::atomic::AtomicU64>,
+    sync_failures: Arc<std::sync::atomic::AtomicU32>,
 ) {
     const FAST: u64 = 8;
     /// How long the fast cadence wins after a message arrives.
@@ -1997,6 +2029,8 @@ async fn sync_loop(
                 if first || count > 0 {
                     println!("sync: {} new messages", count);
                 }
+                last_sync.store(wire_time(), std::sync::atomic::Ordering::Relaxed);
+                sync_failures.store(0, std::sync::atomic::Ordering::Relaxed);
                 first = false;
                 if count > 0 {
                     fast_left = FAST_TAIL;
@@ -2011,7 +2045,8 @@ async fn sync_loop(
                 };
             }
             Err(e) => {
-                eprintln!("sync: {e:#}");
+                let strikes = sync_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                eprintln!("sync: {e:#}（连续第 {strikes} 次失败）");
                 interval = Duration::from_secs(20);
             }
         }
