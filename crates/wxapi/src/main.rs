@@ -269,7 +269,9 @@ async fn run_qr_login(
     let computer_name = "wxapi".to_string();
     // A challenge younger than this is still worth resuming: a restart must not
     // invalidate the QR the user already has on screen.
-    const RESUME_LIMIT: u64 = 210;
+    // Matches the refresh backstop: a restart must not throw away a challenge
+    // that is still perfectly scannable.
+    const RESUME_LIMIT: u64 = 870;
     let now = wire_time();
     let resumed = store
         .load_qr()
@@ -296,15 +298,17 @@ async fn run_qr_login(
     };
     show_qr(&attempt, app_qr, link_holder);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(900);
+    // Not a 15-minute attempt: the user may be asleep for hours, and nothing
+    // here is expensive, so keep a scannable QR alive until it is used.
+    let deadline = std::time::Instant::now() + Duration::from_secs(24 * 3600);
     // Wall-clock, not a poll counter: a challenge silently stops being usable
     // after a couple of minutes, and a run of transport errors must not stop us
     // replacing it.
-    // Deliberately long. A challenge that still answers `Pending` is usable, and
-    // replacing it on a short timer means whatever the user already has open is
-    // stale by the time they scan. The server-declared expiry below is the real
-    // trigger; this is only a safety net.
-    let refresh_every = Duration::from_secs(300);
+    // Deliberately long: a challenge that still answers `Pending` is usable.
+    // The server-declared expiry is the real trigger, and a replaced challenge
+    // keeps being polled, so this is only a backstop against a challenge that
+    // dies without saying so. The PNG and the link file therefore stay put.
+    let refresh_every = Duration::from_secs(900);
     let mut refreshed_at = std::time::Instant::now();
     // A replaced challenge stays scannable on the phone for a while, so keep
     // polling it: otherwise a scan that lands on the previous QR is lost.
