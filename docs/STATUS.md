@@ -1,5 +1,12 @@
 # Status — what is done, what is proven, what is not
 
+**Last full verification: 2026-12-11 01:18**, on this commit. 81 tests pass
+(summed from the suites' own `test result: ok. N passed` lines), the plugin is
+clean, the rehearsal is 20 of 20 against a real release binary, the three live
+probes still behave as their claims say, and `wxapid` was smoke-tested with its
+auth boundary checked route by route. Nothing below is a claim older than that
+unless it says so.
+
 Honest split, because "tests pass" and "the server accepted it" are different
 claims. Everything below is from this session on this machine.
 
