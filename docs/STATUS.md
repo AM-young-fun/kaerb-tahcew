@@ -182,6 +182,26 @@ empty.
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
 
+## How far the Linux claim is verified here
+
+The target is Linux, and this machine is Windows. What was actually done, in order
+of strength:
+
+* `cargo check -p wxproto --target x86_64-unknown-linux-gnu --no-default-features`
+  passes: the whole protocol crate type-checks for Linux, no Linux linker or C
+  compiler needed, because that configuration has no C left in it. It found a real
+  bug (see above) the first time it was run.
+* a full `--target x86_64-unknown-linux-gnu` check past the no-C boundary stops on
+  the C dependencies - the vendored SILK, `libsqlite3-sys` and `ring` - which need a
+  Linux `cc`.
+* neither tool that could have supplied one is usable from this shell: Docker's
+  engine answers 500 on every endpoint, and every `wsl` call returns "requires
+  elevation" while approval prompts are off. No `zig`, `clang` or Linux `gcc` is on
+  PATH either.
+
+So: the protocol code is verified for Linux; the C-bearing build is verified only on
+Windows. A first Linux `cargo build --release` is still ahead.
+
 ## `wxapid` smoke-tested against the live service
 
 The multi-tenant service mode had never been run on this machine. With a temp
