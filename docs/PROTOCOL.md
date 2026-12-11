@@ -287,3 +287,19 @@ still the reply to that request, so the decoder must not reject it. Only the
 encryption mode is binding, because that is what the payload is sealed with.
 
 examples/cgi_dispatch_probe.rs reproduces the experiment; it needs no login.
+
+## Refusals explain themselves
+
+A refused secmanualauth is not a bare number: inside the BaseResponse at
+field 1, field 2 is a message whose field 1 is an XML document with the reason in
+a Content CDATA. Verified live by sending the call with fabricated credentials,
+which really does return -5 plus
+
+    <e><ShowType>1</ShowType><Content><![CDATA[账号名输入有误，请重新输入。]]></Content><Action>2</Action></e>
+
+wire::auth_error_text extracts it and the login error carries it. The same
+probe shows the call parses far enough for the service to look the account up,
+which is what validates the auth block layout.
+
+examples/login_probe.rs also probes pushloginurl (654, answers -2017 with a
+fabricated token) so both of these paths are known to exist before they matter.

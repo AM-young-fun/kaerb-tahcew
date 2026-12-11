@@ -292,6 +292,32 @@ pub fn decode_push(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((identifier, notify_key))
 }
 
+/// The human-readable message a refused `secmanualauth` carries.
+///
+/// Shape taken from a real reply: inside the `BaseResponse` at field 1, field 2
+/// is another message whose field 1 is an XML document with the text in a
+/// `Content` CDATA section. Fabricated credentials really do produce this, which
+/// is how the layout was derived - so the API can show the service's own words
+/// instead of a bare number.
+pub fn auth_error_text(input: &[u8]) -> Option<String> {
+    let outer = p::decode(input).ok()?;
+    let base = p::decode(p::optional_data(&outer, 1).ok()??).ok()?;
+    let inner = p::decode(p::optional_data(&base, 2).ok()??).ok()?;
+    let xml = String::from_utf8(p::optional_data(&inner, 1).ok()??.to_vec()).ok()?;
+    // Prefer the CDATA text; fall back to the whole document.
+    if let Some(start) = xml.find("CDATA[") {
+        let rest = &xml[start + "CDATA[".len()..];
+        if let Some(end) = rest.find("]]>") {
+            let text = rest[..end].trim().to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    let trimmed = xml.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// `secautoauth` (CGI 763): renew a saved session from the `auto_auth_key` the
 /// original auth handed back, with no phone involvement.
 pub fn auto_auth(state: &AccountState, point: &[u8], computer_name: &str) -> Result<Vec<u8>> {
@@ -1199,6 +1225,29 @@ mod tests {
 
     /// The three documented tails, for cursor `{1:{1:11, 2:7}}` and message
     /// cursor `b"k"` - quoted so the encoder is byte-exact.
+    #[test]
+    fn negative_codes_encode_bare() {
+        // Live bytes from a real `secmanualauth` refusal: field 1, varint -5,
+        // i.e. a bare two's-complement varint and not a zigzag.
+        assert_eq!(p::int32(1, -5), vec![0x08, 0xfb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        assert_eq!(p::int32(1, -301)[..6], [0x08, 0xd3, 0xfd, 0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn auth_error_text_reads_the_server_message() {
+        let xml = "<e>\n<ShowType>1</ShowType>\n<Content><![CDATA[账号名称错误，请重新登录。]]></Content>\n<Action>2</Action>\n</e>";
+        let inner = p::message(&[p::bytes(1, xml.as_bytes())]).unwrap();
+        let base = p::message(&[p::int32(1, -5), p::bytes(2, &inner)]).unwrap();
+        let reply = p::message(&[p::bytes(1, &base), p::uint(2, 0)]).unwrap();
+        assert_eq!(
+            auth_error_text(&reply).as_deref(),
+            Some("账号名称错误，请重新登录。")
+        );
+        // and it must not invent a message where there is none
+        let bare = p::message(&[p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap())]).unwrap();
+        assert_eq!(auth_error_text(&bare), None);
+    }
+
     #[test]
     fn push_login_shape_and_reply() {
         let device = DeviceProfile::generate().unwrap();
