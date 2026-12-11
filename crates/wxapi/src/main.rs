@@ -1191,7 +1191,48 @@ async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &Acc
         }
         Err(e) => eprintln!("同步自检失败 / sync: {e:#}"),
     }
+    media_self_check(client).await;
     println!("-- 自检结束 / self check done --");
+}
+
+/// Exercise the media path as far as it goes without sending anything.
+///
+/// A synthesised PNG goes through `getcdndns`, endpoint selection, AES-128-ECB,
+/// chunking and the `/uploadv3` reply; a synthesised tone goes through the SILK
+/// encoder. Only `uploadmsgimg` (the actual message) is left unproven, so the
+/// first real image is not also the first test of the CDN.
+async fn media_self_check(client: &Client) {
+    println!("-- CDN 上传自检（不发消息）/ CDN self check, sends nothing --");
+    let Some(own) = client.account().map(|a| a.own_username) else {
+        println!("  未登录，跳过 / not logged in");
+        return;
+    };
+
+    let path = app_qr_dir().join("selftest-image.png");
+    if let Err(e) = image::DynamicImage::new_rgb8(640, 480).save(&path) {
+        eprintln!("  无法生成自检图片 / cannot write the test image: {e}");
+        return;
+    }
+    match wxproto::media::probe_image(client, &own, &path).await {
+        Ok(report) => println!(
+            "  CDN 上传自检通过 / probe ok: {}",
+            serde_json::to_string(&report).unwrap_or_default()
+        ),
+        Err(e) => eprintln!("  CDN 上传自检失败 / probe failed: {e:#}"),
+    }
+
+    // 1 second of a tone at 16 kHz mono, straight into the SILK encoder.
+    let pcm: Vec<i16> = (0..16_000)
+        .map(|i| ((i as f64 * 0.05).sin() * 8_000.0) as i16)
+        .collect();
+    match wxproto::silk::encode_pcm(&pcm) {
+        Ok(bytes) => println!(
+            "  SILK 编码自检 / encoder ok: {} 字节, 1 秒样本, 头部 {:02x?}",
+            bytes.len(),
+            &bytes[..bytes.len().min(10)]
+        ),
+        Err(e) => eprintln!("  SILK 编码自检失败 / encoder failed: {e:#}"),
+    }
 }
 
 /// Run the ordered walkthrough automatically once logged in: read-only self
