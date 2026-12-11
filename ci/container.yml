@@ -1,0 +1,57 @@
+name: container
+
+# Publishes the service image to GitHub Container Registry on every push to
+# main and on version tags:
+#   docker pull ghcr.io/am-young-fun/kaerb-tahcew:latest
+#
+# No secret to configure: the workflow's own GITHUB_TOKEN can write packages
+# once the repository's "Workflow permissions" allow it (Settings → Actions →
+# General → Read and write permissions).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/am-young-fun/kaerb-tahcew
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+# NOTE: this file lives in ci/ because the pushing token lacked the `workflow`
+# scope. To enable it:
+#   mkdir -p .github/workflows && git mv ci/container.yml .github/workflows/container.yml
+#   gh auth refresh -h github.com -s workflow,write:packages
