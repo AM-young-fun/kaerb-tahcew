@@ -151,3 +151,15 @@ empty.
 [docs/API.md](API.md) documents every path, body, answer and error code, taken
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
+
+## Rehearsed end to end, without a phone
+
+scripts/rehearse.ps1 runs 	arget/release/wxapi.exe against the offline mock -
+the *binary*, not the library - and checks each step: challenge, approval,
+credential exchange, the read-only self check, all four sends with their receipts,
+and the round trip. It needs no phone and spends no real challenge, so the
+walkthrough can be proven at any time.
+
+It also happened to exercise two things on the way: the mock refuses the second
+credential call, so the in-place exchange retry had to save the login, and the
+group catalog added its group to the contact list.

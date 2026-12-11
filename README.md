@@ -120,6 +120,10 @@ un.ps1 -NoBuild        # reuse the binary
 scriptsuild.ps1               # just build (stops a running server first)
 `
 
+scripts\rehearse.ps1 runs the whole walkthrough against the offline mock, with no
+phone and no real challenge: it binds the mock on 127.0.0.1:80/:443, points the
+binary at it, and checks every step printed.
+
 scripts\run.ps1 -h-style options are in the file header. On Linux the scripts
 are unnecessary.
 
