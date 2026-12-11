@@ -341,6 +341,8 @@ struct Inner {
     region: Mutex<u32>,
     /// Serializes handshakes so parallel callers do not stampede the server.
     handshake: tokio::sync::Mutex<()>,
+    /// Port bound for the LAN risk proof, once the server asks for one.
+    lan_port: Mutex<Option<u16>>,
 }
 
 /// Cheap-to-clone handle over one account.
@@ -360,6 +362,7 @@ impl Client {
                 account: Mutex::new(None),
                 region: Mutex::new(1),
                 handshake: tokio::sync::Mutex::new(()),
+                lan_port: Mutex::new(None),
             }),
         }
     }
@@ -670,11 +673,32 @@ impl Client {
     }
 
     /// Answer a LAN risk challenge with this host's primary IPv4 address.
+    /// Bind, once, a port from the documented 8050..8100 range.
+    ///
+    /// The phone is told to reach this host there, and 8080 was reported while
+    /// nothing listened on it. The listener only has to exist.
+    async fn lan_listener(&self) -> Result<u16> {
+        if let Some(port) = *self.inner.lan_port.lock().unwrap() {
+            return Ok(port);
+        }
+        let port = match Self::spawn_lan_listener().await {
+            Some(port) => port,
+            None => {
+                eprintln!("[lan] 8050..8100 全被占用，改用临时端口 / range busy, ephemeral");
+                Self::spawn_lan_listener_on(0).await?
+            }
+        };
+        *self.inner.lan_port.lock().unwrap() = Some(port);
+        Ok(port)
+    }
+
+    /// Answer a LAN risk challenge with this host's address and a bound port.
     async fn lan_upload(&self, attempt: &mut LoginAttempt) -> Result<String> {
         let address =
             primary_local_ipv4().ok_or_else(|| anyhow::anyhow!("no local IPv4 address"))?;
+        let port = self.lan_listener().await?;
         let request =
-            wire::lan_request(&attempt.device, &attempt.identifier, &[(address, 8080)])?;
+            wire::lan_request(&attempt.device, &attempt.identifier, &[(address.clone(), port)])?;
         let (reply, cookie) = self
             .prelogin(
                 22312,
@@ -686,7 +710,12 @@ impl Client {
         if !cookie.is_empty() {
             attempt.cookie = cookie;
         }
-        wire::decode_lan(&reply)
+        let token = wire::decode_lan(&reply)?;
+        eprintln!(
+            "[lan] 已上报 {address}:{port}（真的在监听），服务端 token {} 字节",
+            token.len()
+        );
+        Ok(token)
     }
 
     /// Exchange an approved challenge for real credentials.
@@ -862,6 +891,42 @@ fn dump_auth_reply(reply: &[u8]) {
         reply.len(),
         hex::encode(head)
     );
+}
+
+/// Try the documented range; `None` when every port in it is taken.
+async fn spawn_lan_listener() -> Option<u16> {
+    for port in 8050u16..=8100 {
+        if let Ok(listener) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+            Self::serve_lan(listener);
+            return Some(port);
+        }
+    }
+    None
+}
+
+async fn spawn_lan_listener_on(port: u16) -> Result<u16> {
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    let port = listener.local_addr()?.port();
+    Self::serve_lan(listener);
+    Ok(port)
+}
+
+fn serve_lan(listener: tokio::net::TcpListener) {
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
 }
 
 /// Renew a saved session with `secautoauth`; no phone needed. Returns the

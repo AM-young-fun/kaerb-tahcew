@@ -146,8 +146,20 @@ pub fn decode_lan(input: &[u8]) -> Result<String> {
         Some(_) => p::data(&outer, 2)?.to_vec(),
         None => p::data(&inner, 2)?.to_vec(),
     };
-    let token = String::from_utf8(p::stringish(&packed)?)?;
-    ensure!(token.len() <= 4096, "invalid LAN token");
+    let raw = String::from_utf8(p::stringish(&packed)?)?;
+    ensure!(raw.len() <= 4096, "invalid LAN payload");
+    // The payload is a JSON blob - `{"scene":"xwechat","token":"..."}` - not a
+    // bare token, so take the field. Falling back to the whole string keeps a
+    // shape change from breaking the flow.
+    let token = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("token")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or(raw);
     Ok(token)
 }
 
@@ -1257,6 +1269,24 @@ mod tests {
         // and a reply with neither shape is an error, not a silent 0
         let empty = p::message(&[p::uint(2, 1)]).unwrap();
         assert!(p::base_code(&p::decode(&empty).unwrap()).is_err());
+    }
+
+    #[test]
+    fn lan_reply_takes_the_token_out_of_the_json() {
+        let wrap = |body: &str| {
+            p::message(&[
+                p::bytes(1, &p::message(&[p::int32(1, 0)]).unwrap()),
+                p::bytes(2, &p::bytes(1, body.as_bytes())),
+            ])
+            .unwrap()
+        };
+        assert_eq!(
+            decode_lan(&wrap(r#"{"scene":"xwechat","token":"abc123"}"#)).unwrap(),
+            "abc123"
+        );
+        // an unexpected shape falls back to the whole payload, not an error
+        assert_eq!(decode_lan(&wrap("just-a-token")).unwrap(), "just-a-token");
+        assert_eq!(decode_lan(&wrap("")).unwrap(), "");
     }
 
     #[test]
