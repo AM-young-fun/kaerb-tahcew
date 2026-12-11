@@ -1,0 +1,10 @@
+设备名 / device name: Fiona's MacBook Pro
+固定机房 / pinned hosts: 127.0.0.1 + 127.0.0.1
+设备标识 / device id: 6c303432…（UnifiedPCLinux x86_64，已随 state 目录固定）
+HTTP API: http://127.0.0.1:8769
+发现已保存的登录态 wxid_mock_self / found a saved account, probing it
+自动续期成功，无需扫码 / renewed without a scan: uin=305419896
+-- 只读自检 / read-only self check --
+-- CDN 上传自检（不发消息）/ CDN self check, sends nothing --
+  SILK 编码自检 / encoder ok: 4230 字节, 1 秒样本, 头部 [02, 23, 21, 53, 49, 4c, 4b, 5f, 56, 33]
+-- 自检结束 / self check done --

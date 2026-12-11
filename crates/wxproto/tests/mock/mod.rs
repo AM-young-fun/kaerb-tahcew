@@ -536,8 +536,9 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
     eprintln!("mock: answering cgi {cgi} path {path}");
     match cgi {
         // prelogin envelope, mode 12
-        502 | 503 | 252 | 22312 => {
+        502 | 503 | 252 | 22312 | 763 => {
             let (plain, ctx) = open_prelogin(request, mock)?;
+            eprintln!("mock: prelogin cgi {cgi}");
             let reply_plain = match cgi {
                 502 => qr_reply(mock)?,
                 // secautoauth: a renewal that keeps the existing session keys

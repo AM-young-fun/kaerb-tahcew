@@ -74,7 +74,26 @@ try {
     Write-Host ("mock refused a fresh connection: " + $_.Exception.Message)
 }
 Stop-Process -Id $wxapi2.Id -Force -ErrorAction SilentlyContinue
-# Only now: the second start needs the mock alive, and pinned.
+
+# Third start, with the saved session key corrupted so the probe fails on purpose:
+# this is the renewal path (secautoauth), which a restart hits whenever the
+# session has gone stale. It must renew without a scan.
+$account = Join-Path $dir "state\account.json"
+$json = Get-Content $account -Raw | ConvertFrom-Json
+$json.session_key[0] = ($json.session_key[0] + 1) % 256
+[System.IO.File]::WriteAllText($account, ($json | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+
+$wxapi3 = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
+    -ArgumentList "--state-dir", (Join-Path $dir "state"), "--port", "8769", `
+                  "--long-host", "127.0.0.1", "--short-host", "127.0.0.1" `
+    -WorkingDirectory $root -PassThru -NoNewWindow `
+    -RedirectStandardOutput (Join-Path $dir "third.out") -RedirectStandardError (Join-Path $dir "third.err")
+Start-Sleep -Seconds 18
+$third = Get-Content (Join-Path $dir "third.out") -Raw
+$thirdErr = Get-Content (Join-Path $dir "third.err") -Raw
+Stop-Process -Id $wxapi3.Id -Force -ErrorAction SilentlyContinue
+
+# Only now: the later starts need the mock alive, and pinned.
 Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
 Remove-Item Env:\WXPROTO_PIN_OVERRIDE_PEM -ErrorAction SilentlyContinue
 
@@ -88,10 +107,11 @@ $checks = @{
     "the voice was accepted"  = "voice accepted"
     "the round trip confirmed" = "round trip"
     "the second start reused the session" = "saved session is alive"
+    "a stale session renewed without a scan" = "renewed without a scan"
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
-$all = "$out`n$err`n$second"
+$all = "$out`n$err`n$second`n$third`n$thirdErr"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {
@@ -100,6 +120,9 @@ foreach ($name in $checks.Keys) {
         Write-Host "FAIL  $name (looked for '$($checks[$name])')"
         $failed++
     }
+}
+if ($third -notmatch "login link") {
+    Write-Host "note: the third start (forced renewal) asked for no new challenge either"
 }
 if ($second -notmatch "login link") {
     Write-Host "note: the second start asked for no new challenge, as it should"
