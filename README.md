@@ -132,11 +132,16 @@ and no automatic resend of a call whose outcome is uncertain. Credentials are
 written to `state/account.json` after a first successful login, so the scan is
 needed once.
 
+## Licence
+
+MIT, see [LICENSE](LICENSE). Third-party components:
+[THIRD-PARTY.md](THIRD-PARTY.md).
+
 ## Layout
 
 ```
 crates/wxproto/src/     protocol implementation
-crates/wxproto/vendor/  SILK SDK (see its LICENSE files)
+crates/wxproto/vendor/  SILK SDK, verbatim (see THIRD-PARTY.md and its LICENSE files)
 crates/wxapi/src/       HTTP API + console login
 docs/STATUS.md          what is proven vs not, and why
 docs/PROTOCOL.md        byte-level protocol reference

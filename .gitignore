@@ -1,6 +1,8 @@
 /target
 **/*.rs.bk
 state/
+# console-login artefacts: rewritten whenever the QR is replaced
+.wxapi/
 *.png
 !docs/**/*.png
 qr.png
