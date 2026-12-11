@@ -29,16 +29,6 @@ foreach ($port in 80, 443) {
 # exactly the matching check ("the event stream pushed a message", "a failed first
 # challenge was retried") and nothing else - tried once, on purpose.
 #
-# The walkthrough no longer harvests a video from the WeChat cache - it once sent a
-# real clip out of the user's history as though it were a fixture. The mock accepts any
-# bytes as long as the fields are right, so a small synthetic file stands in.
-$fakeVideo = Join-Path $dir "fake.mp4"
-if (-not (Test-Path $fakeVideo)) {
-    $bytes = New-Object byte[] 2048
-    (New-Object Random 7).NextBytes($bytes)
-    [System.IO.File]::WriteAllBytes($fakeVideo, $bytes)
-}
-
 # Expects this to print, in order: a login link, the scan/approval lines, the
 # read-only self check, four accepted sends and the round-trip line.
 param([switch]$NoBuild)
@@ -48,8 +38,27 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 $dir = Join-Path $root "rehearsal"
+
+# The walkthrough no longer harvests a video from the WeChat cache - it once sent a
+# real clip out of the user's history as though it were a fixture. The mock accepts any
+# bytes as long as the fields are right, so a small synthetic file stands in.
+$fakeVideo = Join-Path $dir "fake.mp4"
+if (-not (Test-Path $fakeVideo)) {
+    $bytes = New-Object byte[] 2048
+    (New-Object Random 7).NextBytes($bytes)
+    [System.IO.File]::WriteAllBytes($fakeVideo, $bytes)
+}
 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
 New-Item -ItemType Directory -Path $dir | Out-Null
+
+# The walkthrough no longer harvests a video from the WeChat cache - it once sent a
+# real clip out of the user's history as though it were a fixture. The mock accepts any
+# bytes as long as the fields are right, so a small synthetic file stands in. This has to
+# come after the directory is recreated, or the cleanup deletes it.
+$fakeVideo = Join-Path $dir "fake.mp4"
+$bytes = New-Object byte[] 2048
+(New-Object Random 7).NextBytes($bytes)
+[System.IO.File]::WriteAllBytes($fakeVideo, $bytes)
 
 if (-not $NoBuild) {
     & (Join-Path $PSScriptRoot "build.ps1")
