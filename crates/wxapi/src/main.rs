@@ -45,6 +45,8 @@ struct App {
     store: AccountStore,
     state: Arc<Mutex<LocalState>>,
     qr_png: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Current challenge link, so a headless caller can still act on it.
+    login_link: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Default, Clone)]
@@ -173,13 +175,17 @@ fn describe(message: &wxproto::wire::AddMessage) -> String {
 
 /// Print the QR, then poll until the phone approves. Reprints whenever the
 /// challenge expires, because a QR challenge only lives a few minutes.
-async fn console_login(client: &Client, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) -> Result<()> {
+async fn console_login(
+    client: &Client,
+    app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
+    link_holder: &Arc<Mutex<Option<String>>>,
+) -> Result<()> {
     let computer_name = "wxapi".to_string();
     let mut attempt = client
         .start_qr_login(&computer_name)
         .await
         .context("request a login QR from the WeChat login service")?;
-    show_qr(&attempt, app_qr);
+    show_qr(&attempt, app_qr, link_holder);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(900);
     let mut polls: u32 = 0;
@@ -195,7 +201,7 @@ async fn console_login(client: &Client, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) ->
                 polls += 1;
                 if polls % 75 == 0 {
                     attempt = client.start_qr_login(&computer_name).await?;
-                    show_qr(&attempt, app_qr);
+                    show_qr(&attempt, app_qr, link_holder);
                     polls = 0;
                 }
                 std::thread::sleep(Duration::from_millis(2000));
@@ -203,7 +209,7 @@ async fn console_login(client: &Client, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) ->
             Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
                 println!("二维码失效，重新获取 / QR expired, requesting a new one");
                 attempt = client.start_qr_login(&computer_name).await?;
-                show_qr(&attempt, app_qr);
+                show_qr(&attempt, app_qr, link_holder);
                 polls = 0;
             }
             Err(e) => {
@@ -213,7 +219,7 @@ async fn console_login(client: &Client, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) ->
                     match client.start_qr_login(&computer_name).await {
                         Ok(next) => {
                             attempt = next;
-                            show_qr(&attempt, app_qr);
+                            show_qr(&attempt, app_qr, link_holder);
                             polls = 0;
                         }
                         Err(e) => eprintln!("re-request QR: {e:#}"),
@@ -232,7 +238,11 @@ async fn console_login(client: &Client, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) ->
 }
 
 /// Render one challenge to the console and remember its PNG for `GET /api/qr`.
-fn show_qr(attempt: &wxproto::client::LoginAttempt, app_qr: &Arc<Mutex<Option<Vec<u8>>>>) {
+fn show_qr(
+    attempt: &wxproto::client::LoginAttempt,
+    app_qr: &Arc<Mutex<Option<Vec<u8>>>>,
+    link_holder: &Arc<Mutex<Option<String>>>,
+) {
     match qr::console_qr(&attempt.qr_png) {
         Ok((content, art)) => {
             println!("\n== 微信扫码登录 / scan to log in ==");
@@ -243,7 +253,9 @@ fn show_qr(attempt: &wxproto::client::LoginAttempt, app_qr: &Arc<Mutex<Option<Ve
         }
         Err(e) => println!("(cannot render the QR here: {e})"),
     }
-    println!("登录链接 / login link: {}", attempt.login_link());
+    let link = attempt.login_link();
+    println!("登录链接 / login link: {link}");
+    *link_holder.lock().unwrap() = Some(link);
     let _ = std::fs::write(app_qr_dir().join("login-qr.png"), &attempt.qr_png);
     println!(
         "二维码 PNG / QR png: {}",
@@ -272,6 +284,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
         "contacts": state.contacts.len(),
         "chats": state.chats.len(),
         "sync_cursor_bytes": state.cursor.len(),
+        "login_link": app.login_link.lock().unwrap().clone(),
     }))
 }
 
@@ -540,11 +553,13 @@ async fn main() -> Result<()> {
     let own = client.account().map(|a| a.own_username).unwrap_or_default();
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
     let qr_png = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let login_link = Arc::new(Mutex::new(None::<String>));
     let app = App {
         client: client.clone(),
         store: store.clone(),
         state: state.clone(),
         qr_png: qr_png.clone(),
+        login_link: login_link.clone(),
     };
 
     // Serve first, log in in the background: the API is reachable while the
@@ -554,9 +569,10 @@ async fn main() -> Result<()> {
         let store = store.clone();
         let state = state.clone();
         let app_qr = qr_png.clone();
+        let app_link = login_link.clone();
         tokio::spawn(async move {
             if client.account().is_none() {
-                if let Err(e) = console_login(&client, &app_qr).await {
+                if let Err(e) = console_login(&client, &app_qr, &app_link).await {
                     eprintln!("login failed: {e:#}");
                     return;
                 }
