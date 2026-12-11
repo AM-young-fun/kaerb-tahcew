@@ -9,6 +9,10 @@
 #   scripts\run.ps1 -TextOnly          scan and send one text, no image/video/voice
 #   scripts\run.ps1 -DeviceName MY-PC -DeviceType 'Windows 10'
 #                                      what the phone lists this login as
+#   scripts\run.ps1 -KeepExisting      do not stop a service already on the port
+#
+# Running it again replaces an instance on the same port by default (Windows lets
+# two bind it, which otherwise leaves two processes and a confused machine).
 #
 # The QR is printed in the console, written to .wxapi\login-qr.png, and its link
 # to .wxapi\login-link.txt. It stays scannable across restarts.
