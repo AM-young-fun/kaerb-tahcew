@@ -618,7 +618,7 @@ impl LongLink {
         loop {
             if self.pending_packets.len() >= 4 {
                 let n = u32::from_be_bytes(self.pending_packets[..4].try_into()?) as usize;
-                ensure!(n >= 16 && n <= MAX_MESSAGE_BYTES + 16, "bad longlink length");
+                ensure!((16..=MAX_MESSAGE_BYTES + 16).contains(&n), "bad longlink length");
                 ensure!(
                     self.pending_packets.len() < 8 || self.pending_packets[4..8] == [0, 16, 0, 1],
                     "bad longlink envelope"

@@ -16,7 +16,7 @@ use wxproto::wire;
 #[tokio::main]
 async fn main() -> Result<()> {
     let timeout = std::time::Duration::from_secs(25);
-    let mut session = LongLink::connect("long.weixin.qq.com", timeout).await?;
+    let session = LongLink::connect("long.weixin.qq.com", timeout).await?;
     println!(
         "MMTLS handshake OK: cert_region={} cert_version={}",
         session.certificate_region, session.certificate_version

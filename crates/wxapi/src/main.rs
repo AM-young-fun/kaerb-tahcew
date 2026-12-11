@@ -457,7 +457,7 @@ fn show_qr(
             Ok(bytes) if !bytes.is_empty() => {
                 // Also recover the encoded content so the helper file stays in
                 // step with the image.
-                if let Some((Some(content), _)) = qr::console_qr(&bytes).ok() {
+                if let Ok((Some(content), _)) = qr::console_qr(&bytes) {
                     let _ = std::fs::write(
                         app_qr_dir().join("login-qr-content.txt"),
                         format!("{content}\n"),
@@ -488,7 +488,7 @@ fn show_qr(
     let _ = std::fs::write(app_qr_dir().join("login-link.txt"), format!("{link}\n"));
     *link_holder.lock().unwrap() = Some(link);
     let _ = std::fs::write(app_qr_dir().join("login-qr.png"), &attempt.qr_png);
-    if let Some((Some(content), _)) = qr::console_qr(&attempt.qr_png).ok() {
+    if let Ok((Some(content), _)) = qr::console_qr(&attempt.qr_png) {
         let _ = std::fs::write(app_qr_dir().join("login-qr-content.txt"), format!("{content}\n"));
     }
     println!(
@@ -1012,7 +1012,7 @@ async fn self_check(client: &Client, state: &Arc<Mutex<LocalState>>, store: &Acc
                 if index % 50 == 0 && index > 0 {
                     println!("  通讯录 {}/{} …", index * 2, total);
                 }
-                if let Ok(records) = client.lookup_contacts(&chunk.to_vec()).await {
+                if let Ok(records) = client.lookup_contacts(chunk).await {
                     for record in records {
                         contacts.push(wxproto::media::StoredContact {
                             username: record.username,
