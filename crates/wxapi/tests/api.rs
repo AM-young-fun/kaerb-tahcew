@@ -238,7 +238,86 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     wxapi::verify(&app.client, &app.state, &app.store, "nobody here", None, false).await;
     assert_eq!(mock.state.lock().unwrap().sent_text.len(), sent.len());
 
+    // a port of its own: the mock already holds 80
+    let server_app = app.clone();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, wxapi::router(server_app)).await;
+    });
+
+    let (status, body) = raw(port, "GET", "/", None).await?;
+    assert_eq!(status, 200);
+    assert!(body.contains("wxapi"));
+
+    let (status, body) = raw(port, "GET", "/api/status", None).await?;
+    assert_eq!(status, 200);
+    let json: Value = serde_json::from_str(&body)?;
+    assert_eq!(json["logged_in"], true);
+
+    // every documented path exists, with the right method
+    for path in ["/api/contacts", "/api/chats", "/api/groups"] {
+        let (status, _) = raw(port, "GET", path, None).await?;
+        assert_eq!(status, 200, "{path}");
+    }
+    for path in [
+        "/api/send/text",
+        "/api/send/image",
+        "/api/send/video",
+        "/api/send/voice",
+        "/api/probe/image",
+    ] {
+        // a bad body must reach the handler, not the router
+        let (status, _) = raw(port, "POST", path, Some("{}")).await?;
+        assert_ne!(status, 404, "{path} is not routed");
+        assert_ne!(status, 405, "{path} does not accept POST");
+    }
+
+    let (status, body) = raw(
+        port,
+        "POST",
+        "/api/send/text",
+        Some(r#"{"to":"Mock Friend","text":"over http"}"#),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        mock.state.lock().unwrap().sent_text.last().map(String::as_str),
+        Some("over http")
+    );
+
+    // a wrong method and an unknown path are refused, not swallowed
+    let (status, _) = raw(port, "GET", "/api/send/text", None).await?;
+    assert_eq!(status, 405);
+    let (status, _) = raw(port, "GET", "/api/nope", None).await?;
+    assert_eq!(status, 404);
+
+    server.abort();
+
     serving.abort();
     serving_cdn.abort();
     Ok(())
 }
+
+/// One hand-written HTTP/1.1 exchange, so the routes are exercised as routes.
+async fn raw(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    Ok((status, body))
+}
+
