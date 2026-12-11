@@ -192,6 +192,25 @@ empty.
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
 
+## The size limits, audited against the spec's table
+
+The ceiling bug was one row of a table, so every other limit was compared to it
+afterwards. They match:
+
+| spec | code |
+| --- | --- |
+| `MAX_MESSAGE_BYTES` 16 777 216 | `MAX_MESSAGE_BYTES` 16 MiB |
+| `MAX_CDN_BODY` 2 097 152 | `MAX_CDN_BODY` 2 MiB |
+| `MAX_NATIVE_UPLOAD_BYTES` 26 214 383 | `MAX_UPLOAD_BYTES` 25 MiB - 17 |
+| `MAX_RESERVED_FILE_BYTES` 536 870 912 | `MAX_RESERVED_BYTES` 512 MiB (files only) |
+| `UPLOAD_CHUNK` 65 536 | `UPLOAD_CHUNK` 65 536 |
+| `VOICE_UPLOAD_CHUNK_BYTES` 32 768 | `VOICE_CHUNK` 32 768 |
+| `MAX_RECORD_PLAINTEXT` 65 519 | `MAX_RECORD_PLAINTEXT` `u16::MAX - 16` |
+| voice plaintext 456 010 | `MAX_VOICE_BYTES` 456 010 |
+
+The one that did not match was the object ceiling, which guarded images, videos and
+files alike and is now split. Nothing else in that table is off.
+
 ## Files above 25 MiB used to be unsendable
 
 Found while wiring the reservation: `Object::prepare` guarded the *whole* object at
