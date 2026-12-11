@@ -698,12 +698,18 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
     }))
 }
 
-pub async fn qr_png_handler(State(app): State<App>) -> Result<Vec<u8>, (StatusCode, String)> {
-    app.qr_png
+/// The current challenge as a PNG, labelled as one - otherwise a browser offers
+/// to download it instead of showing it.
+pub async fn qr_png_handler(
+    State(app): State<App>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), (StatusCode, String)> {
+    let png = app
+        .qr_png
         .lock()
         .unwrap()
         .clone()
-        .ok_or((StatusCode::NOT_FOUND, "no QR issued".into()))
+        .ok_or((StatusCode::NOT_FOUND, "no QR issued".into()))?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "image/png")], png))
 }
 
 #[derive(Deserialize)]
