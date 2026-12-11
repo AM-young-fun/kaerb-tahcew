@@ -59,6 +59,11 @@ docker run -d --name wxapid \
 
 ---
 
+> **最省事的绑定方式**：用浏览器打开服务根路径 `/`，点「开始绑定」，用微信扫码即可。
+> 会话 id 会直接显示在页面上（复制到 `WXAPI_MOCHI_SESSION` 之类的地方）。
+> 页面调用的两个公开接口是 `POST /public/session` 和 `GET /public/session/{id}`，
+> 不需要 API key——session id 本身就是 128 位随机串。
+
 ## 2. 绑定流程
 
 ```

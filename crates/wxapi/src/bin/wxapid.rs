@@ -192,6 +192,9 @@ fn router(ctx: Ctx) -> Router {
     // No key: a webpage has to be able to point an <img> at the QR, and the
     // session id is 128 random bits.
     let public = Router::new()
+        .route("/", get(landing))
+        .route("/public/session", post(public_create))
+        .route("/public/session/{id}", get(public_status))
         .route("/healthz", get(healthz))
         .route("/v1/sessions/{id}/qr.png", get(qr_png))
         .route("/mochi/login", post(mochi_login))
@@ -757,4 +760,138 @@ fn mochi_session(ctx: &Ctx) -> Result<String, ApiError> {
         .as_ref()
         .map(|m| m.session.clone())
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "mochi bridge is not configured".into()))
+}
+
+// ---------------------------------------------------------------------------
+// Public onboarding: open the root page, scan once, the session is stored.
+// ---------------------------------------------------------------------------
+
+const LANDING: &str = r##"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>绑定微信</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0f1115; color:#e6e8ee; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  .card { width:min(420px,92vw); background:#171a21; border:1px solid #262b36; border-radius:16px; padding:28px; }
+  h1 { margin:0 0 6px; font-size:20px; }
+  p  { margin:0 0 18px; color:#9aa3b2; font-size:14px; }
+  button { width:100%; padding:12px 16px; border:0; border-radius:10px; background:#6d5dfc; color:#fff;
+           font-size:15px; font-weight:600; cursor:pointer; }
+  button.secondary { background:#262b36; font-weight:500; }
+  button:disabled { opacity:.5; cursor:default; }
+  #qr { display:none; }
+  #qr img { width:100%; border-radius:12px; background:#fff; padding:12px; box-sizing:border-box; }
+  .row { display:flex; gap:10px; margin-top:14px; }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:13px; background:#262b36; color:#9aa3b2; }
+  .badge.ok { background:#12351f; color:#5ddc9a; }
+  .badge.warn { background:#3a2a12; color:#f0b95c; }
+  code { display:block; word-break:break-all; background:#0f1115; border:1px solid #262b36; border-radius:8px;
+         padding:10px; font-size:13px; color:#9fd0ff; margin-top:8px; }
+</style></head><body>
+<div class="card">
+  <h1>绑定微信</h1>
+  <p>用微信扫下面的二维码，手机上点确认。绑定信息保存在服务端的数据库里，只需扫一次。</p>
+  <button id="start">开始绑定</button>
+  <div id="qr">
+    <img id="qrimg" alt="二维码">
+    <div class="row"><span class="badge" id="state">等待扫码</span></div>
+    <p id="hint" style="margin-top:14px">二维码几分钟就过期，过期后点下面重新生成。</p>
+    <button id="again" class="secondary">重新生成二维码</button>
+  </div>
+  <div id="done" style="display:none">
+    <span class="badge ok">绑定成功</span>
+    <p style="margin-top:14px">这个会话已经保存，之后所有接口用它：</p>
+    <code id="sid"></code>
+    <button id="copy" class="secondary" style="margin-top:12px">复制会话 id</button>
+  </div>
+</div>
+<script>
+let sid = null, timer = null;
+const $ = (id) => document.getElementById(id);
+function setState(text, cls) { const el = $('state'); el.textContent = text; el.className = 'badge ' + (cls || ''); }
+
+async function start() {
+  $('start').disabled = true;
+  try {
+    const r = await fetch('/public/session', { method: 'POST' });
+    const d = await r.json();
+    if (!d.session_id) throw new Error(d.error || 'create failed');
+    sid = d.session_id;
+    $('qrimg').src = '/v1/sessions/' + sid + '/qr.png?t=' + Date.now();
+    $('start').style.display = 'none';
+    $('qr').style.display = 'block';
+    $('done').style.display = 'none';
+    setState('等待扫码');
+    poll();
+  } catch (e) {
+    $('start').disabled = false;
+    alert('创建会话失败: ' + e.message);
+  }
+}
+
+async function poll() {
+  clearTimeout(timer);
+  if (!sid) return;
+  try {
+    const r = await fetch('/public/session/' + sid);
+    const d = await r.json();
+    if (d.bound) {
+      $('qr').style.display = 'none';
+      $('done').style.display = 'block';
+      $('sid').textContent = d.session_id;
+      return;
+    }
+    if (d.status === 'scanned') setState('已扫码，请在手机上点确认', 'warn');
+    else if (d.status === 'expired' || d.status === 'rejected') {
+      setState('二维码已失效，请重新生成', 'warn');
+      return;
+    } else setState('等待扫码');
+    $('qrimg').src = '/v1/sessions/' + sid + '/qr.png?t=' + Date.now();
+  } catch (e) { /* keep polling */ }
+  timer = setTimeout(poll, 2000);
+}
+
+$('start').onclick = start;
+$('again').onclick = start;
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('sid').textContent); $('copy').textContent = '已复制'; }
+  catch (e) { $('copy').textContent = '请手动复制'; }
+};
+</script></body></html>"##;
+
+async fn landing() -> axum::response::Html<&'static str> {
+    axum::response::Html(LANDING)
+}
+
+/// Create a login session without the API key: this is the page an end user
+/// opens once. The session id is 128 random bits, and it is the only handle.
+async fn public_create(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    let (id, link) = ctx.service.create().await?;
+    Ok(Json(json!({
+        "session_id": id,
+        "login_link": link,
+        "qr_url": format!("/v1/sessions/{id}/qr.png"),
+        "status": "pending",
+    })))
+}
+
+async fn public_status(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let row = ctx
+        .service
+        .db()
+        .session(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown session {id}")))?;
+    Ok(Json(json!({
+        "session_id": row.id,
+        "status": row.status,
+        "bound": row.status == "bound",
+        "own_username": row.own_username,
+        "login_link": row.login_link,
+        "qr_url": format!("/v1/sessions/{}/qr.png", row.id),
+    })))
 }
