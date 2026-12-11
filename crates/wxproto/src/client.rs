@@ -718,8 +718,30 @@ impl Client {
         Ok(token)
     }
 
-    /// Exchange an approved challenge for real credentials.
+    /// Exchange an approved challenge for real credentials, retrying in place.
+    ///
+    /// The scan is the expensive part and the approval stays good for fifteen
+    /// minutes, so a transport hiccup - a TUN proxy timing out was observed -
+    /// must not cost the user a new scan. The 301 redirect is already retried
+    /// inside a single attempt.
     pub async fn complete_login(&self, attempt: &mut LoginAttempt) -> Result<AccountState> {
+        let mut last = None;
+        for round in 0..3 {
+            match self.complete_login_once(attempt).await {
+                Ok(account) => return Ok(account),
+                Err(e) => {
+                    eprintln!("换凭证失败（第 {} 次）/ exchange failed: {e:#}", round + 1);
+                    last = Some(e);
+                    if round < 2 {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("exchange failed")))
+    }
+
+    async fn complete_login_once(&self, attempt: &mut LoginAttempt) -> Result<AccountState> {
         ensure!(
             attempt.status == LoginStatus::Approved,
             "login has not been approved"
