@@ -117,18 +117,22 @@ pub async fn cdn_config(client: &Client) -> Result<CdnConfig> {
     let group = p::decode(p::data(&f, 2)?)?;
     let version = u32::try_from(p::scalar(&group, 1)?)?;
     let uin = u32::try_from(p::scalar(&group, 2)?)?;
-    let auth_key = p::unbuffer(p::data(&group, 8)?)?;
+    let auth_key = match p::optional_data(&group, 8) {
+        Ok(Some(raw)) => p::unbuffer(raw)?,
+        _ => {
+            let fields: Vec<u32> = group.iter().map(|f| f.number).collect();
+            eprintln!("getcdndns group fields: {fields:?}");
+            bail!("CDN group has no auth key at field 8");
+        }
+    };
     ensure!(!auth_key.is_empty(), "empty CDN auth key");
-    let mut endpoints = Vec::new();
-    for field in group.iter().filter(|f| f.number == 6) {
-        let p::Value::Bytes(raw) = &field.value else {
-            bail!("invalid CDN endpoint");
-        };
-        let item = p::decode(raw)?;
-        let text = std::str::from_utf8(p::data(&item, 1)?)?;
-        if let Ok(ip) = text.parse::<Ipv4Addr>() {
-            if public_ipv4(ip) {
-                endpoints.push(ip);
+    let mut endpoints = collect_endpoints(&group)?;
+    // The 4.x client keeps a second, "safe" group; its endpoints are a useful
+    // fallback when the primary ones are unreachable from this network.
+    if let Ok(Some(safe)) = p::optional_data(&f, 7) {
+        if let Ok(safe_group) = p::decode(safe) {
+            if let Ok(more) = collect_endpoints(&safe_group) {
+                endpoints.extend(more);
             }
         }
     }
@@ -143,6 +147,24 @@ pub async fn cdn_config(client: &Client) -> Result<CdnConfig> {
         auth_key,
         endpoints,
     })
+}
+
+fn collect_endpoints(group: &[p::Field]) -> Result<Vec<Ipv4Addr>> {
+    let mut out = Vec::new();
+    for field in group.iter().filter(|f| f.number == 6) {
+        let p::Value::Bytes(raw) = &field.value else {
+            continue;
+        };
+        let Ok(item) = p::decode(raw) else { continue };
+        let Ok(raw) = p::data(&item, 1) else { continue };
+        let Ok(text) = std::str::from_utf8(raw) else { continue };
+        if let Ok(ip) = text.parse::<Ipv4Addr>() {
+            if public_ipv4(ip) {
+                out.push(ip);
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -491,8 +513,25 @@ fn thumbnail(source: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     Ok((out.into_inner(), w, h))
 }
 
-/// Send an image to a peer.
-pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Result<MediaOutcome> {
+/// Everything the CDN half of an image send produced, so it can be inspected
+/// without submitting a message.
+pub struct ImageUpload {
+    pub file_id: String,
+    pub thumb_id: String,
+    pub plaintext_bytes: usize,
+    pub ciphertext_bytes: usize,
+    pub thumb_plaintext_bytes: usize,
+    pub aes_key_hex: String,
+    pub file_md5_hex: String,
+    pub endpoints: Vec<String>,
+}
+
+/// Upload the image and its thumbnail, without sending anything.
+pub async fn upload_image(
+    client: &Client,
+    destination: &str,
+    path: &Path,
+) -> Result<(ImageUpload, Object, Object, u32, u32, CdnConfig)> {
     let state = client.require_account()?;
     let config = cdn_config(client).await?;
     let name = file_name(path);
@@ -501,7 +540,16 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
     let aes_key = random::<16>()?;
     let object = Object::prepare(&plain, aes_key)?;
     let thumb = Object::prepare(&thumb_plain, aes_key)?;
-
+    let summary = ImageUpload {
+        file_id: String::new(),
+        thumb_id: String::new(),
+        plaintext_bytes: object.plaintext_len,
+        ciphertext_bytes: object.ciphertext.len(),
+        thumb_plaintext_bytes: thumb.plaintext_len,
+        aes_key_hex: hex::encode(aes_key),
+        file_md5_hex: hex::encode(md5(&plain)),
+        endpoints: config.endpoints.iter().map(|ip| ip.to_string()).collect(),
+    };
     let request = UploadRequest {
         config: &config,
         destination,
@@ -511,6 +559,44 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
     };
     let file_id = upload_object(&request, &object, 2, Some((&thumb, tw, th))).await?;
     let thumb_id = upload_object(&request, &thumb, 3, None).await?;
+    let mut summary = summary;
+    summary.file_id = file_id;
+    summary.thumb_id = thumb_id;
+    Ok((summary, object, thumb, tw, th, config))
+}
+
+/// Probe the upload half for `path`, sending no message.
+pub async fn probe_image(
+    client: &Client,
+    destination: &str,
+    path: &Path,
+) -> Result<serde_json::Value> {
+    let (summary, _object, _thumb, tw, th, _config) = upload_image(client, destination, path).await?;
+    Ok(serde_json::json!({
+        "uploaded": true,
+        "endpoints": summary.endpoints,
+        "file_id": summary.file_id,
+        "thumb_file_id": summary.thumb_id,
+        "plaintext_bytes": summary.plaintext_bytes,
+        "ciphertext_bytes": summary.ciphertext_bytes,
+        "thumb_plaintext_bytes": summary.thumb_plaintext_bytes,
+        "thumbnail": {"width": tw, "height": th},
+        "aes_key_hex": summary.aes_key_hex,
+        "file_md5_hex": summary.file_md5_hex,
+    }))
+}
+
+/// Send an image to a peer.
+pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Result<MediaOutcome> {
+    let state = client.require_account()?;
+    let (summary, _object, thumb, tw, th, _config) =
+        upload_image(client, destination, path).await?;
+    let file_id = summary.file_id;
+    let thumb_id = summary.thumb_id;
+    let aes_key = hex::decode(&summary.aes_key_hex)?;
+    let aes_key: [u8; 16] = aes_key.as_slice().try_into()?;
+    let plain_len = summary.plaintext_bytes;
+    let file_md5 = summary.file_md5_hex;
 
     let client_id = format!("{}", unix_time()?);
     let mut fields = vec![
@@ -531,13 +617,13 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
         p::bytes(17, hex::encode(aes_key).as_bytes()),
         p::int32(18, 1),
         p::int32(19, 0),
-        p::int32(20, plain.len() as i32),
+        p::int32(20, plain_len as i32),
         p::bytes(21, thumb_id.as_bytes()),
         p::int32(22, thumb.plaintext_len as i32),
         p::int32(23, th as i32),
         p::int32(24, tw as i32),
         p::bytes(25, hex::encode(aes_key).as_bytes()),
-        p::bytes(27, hex::encode(md5(&plain)).as_bytes()),
+        p::bytes(27, file_md5.as_bytes()),
         p::uint(28, 0),
         p::uint(30, 0),
         p::uint(36, 0),
@@ -564,7 +650,7 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
         accepted: true,
         message_type: 3,
         server_message_id: Some(server_message_id.to_string()),
-        uploaded_bytes: plain.len(),
+        uploaded_bytes: plain_len,
         file_id,
     })
 }
