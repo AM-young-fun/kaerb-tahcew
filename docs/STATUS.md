@@ -152,6 +152,24 @@ empty.
 from the handlers: the login and status calls, the read calls, the four sends and
 the CDN probe, plus what each field means.
 
+## `wxapid` smoke-tested against the live service
+
+The multi-tenant service mode had never been run on this machine. With a temp
+database and an API key it starts, answers `GET /healthz` with
+`{"ok":true,"service":"wxapid"}`, and `POST /v1/sessions` returns a real challenge:
+
+```json
+{"session_id":"77a1284d…","login_link":"https://login.weixin.qq.com/l/d2JuMXNJ…",
+ "status":"pending","qr_url":"/v1/sessions/77a1284d…/qr.png","expires_in":900}
+```
+
+`GET /v1/sessions/{id}` reports that status and `GET /v1/sessions/{id}/qr.png`
+returns `200 image/png` (3787 bytes), so the whole login hand-off works before a
+phone is involved. Binding an account needs the scan, as with `wxapi`.
+
+Not yet checked: the Dockerfile and compose file build (the engine is installed but
+was not running when this was written).
+
 ## Rehearsed end to end, without a phone
 
 scripts/rehearse.ps1 runs 	arget/release/wxapi.exe against the offline mock -
