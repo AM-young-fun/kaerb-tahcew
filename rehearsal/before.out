@@ -1,7 +1,7 @@
 设备名 / device name: COMPUTER
 固定机房 / pinned hosts: 127.0.0.1 + 127.0.0.1
 手机上将显示 / the phone will list this login as: 「COMPUTER」(UnifiedPCLinux x86_64)  —— 想改的话，请在扫码前用 --device-name / --device-type
-设备标识 / device id: 6c643838…（UnifiedPCLinux x86_64，已随 state 目录固定）
+设备标识 / device id: 6c303030…（UnifiedPCLinux x86_64，已随 state 目录固定）
 HTTP API: http://127.0.0.1:8767
 
 == 微信扫码登录 / scan to log in ==
@@ -25,8 +25,6 @@ HTTP API: http://127.0.0.1:8767
     ▀▀▀▀▀▀▀ ▀▀▀ ▀    ▀▀▀▀ ▀ ▀▀  ▀    
                                      
                                      
-登录链接 / login link: https://login.weixin.qq.com/l/VLK35ZwsTyBaVEElys11CA==（签发 0 秒前）
+登录链接 / login link: https://login.weixin.qq.com/l/a5B6Bxj9GyPXKS/UgUYcog==（签发 0 秒前）
 二维码 PNG / QR png: .wxapi\login-qr.png
 提示：码约 3 分钟有效，失效会自动换新；扫码前重读一次 login-qr.png 最稳。
-手机已确认授权 / approved on the phone
-已扫码，正在换取登录凭证 / approved, exchanging credentials

@@ -70,6 +70,9 @@ pub struct State {
     pub sent_videos: usize,
     pub heartbeats: usize,
     pub renewals: usize,
+    /// Challenge requests to refuse before answering one, so the retry on a
+    /// start-up failure is exercised.
+    pub qr_budget: u32,
     /// Renewals to refuse before accepting one, so the escalation to a push
     /// confirmation gets exercised.
     pub renew_budget: u32,
@@ -100,6 +103,7 @@ impl Mock {
                 cdn_auth_key: vec![0x5au8; 16],
                 echo_budget: 2,
                 renew_budget: 1, // the first renewal is refused: escalates to a push
+                qr_budget: 1,    // the first challenge request is refused: the retry recovers
                 ..Default::default()
             }),
         })
@@ -551,7 +555,20 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
             let (plain, ctx) = open_prelogin(request, mock)?;
             eprintln!("mock: prelogin cgi {cgi}");
             let reply_plain = match cgi {
-                502 => qr_reply(mock)?,
+                502 => {
+                    let mut guard = mock.state.lock().unwrap();
+                    if guard.qr_budget > 0 {
+                        guard.qr_budget -= 1;
+                        // a refusal, not a transport failure: start_qr_login errors
+                        p::message(&[
+                            p::bytes(1, &p::message(&[p::int32(1, -5)])?),
+                            p::uint(2, 0),
+                        ])?
+                    } else {
+                        drop(guard);
+                        qr_reply(mock)?
+                    }
+                }
                 // secautoauth: a renewal that keeps the existing session keys
                 // (mask without bit 1) - the shape a second start of the binary
                 // hits. Like a manual auth it arrives on the *prelogin* envelope,

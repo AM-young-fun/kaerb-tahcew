@@ -39,7 +39,7 @@ $wxapi0 = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
                   "--long-host", "127.0.0.1", "--short-host", "127.0.0.1" `
     -WorkingDirectory $root -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $dir "before.out") -RedirectStandardError (Join-Path $dir "before.err")
-Start-Sleep -Seconds 4
+Start-Sleep -Seconds 7
 $linkBefore = ""
 try { $linkBefore = (Invoke-RestMethod "http://127.0.0.1:8767/api/status").login_link } catch { }
 Stop-Process -Id $wxapi0.Id -Force -ErrorAction SilentlyContinue
@@ -234,6 +234,7 @@ $checks = @{
     "the event stream said ready" = "event: ready"
     "the event stream pushed a message" = '"type":"message"'
     "a restart resumed the challenge" = "RESUME OK"
+    "a failed first challenge was retried" = "retrying in 5s"
     "a logout left a working login flow" = "LOGOUT OK"
     "a refused renewal escalated to a push" = "pushed a confirmation"
     "an image sent by url was accepted" = '"accepted":true'
@@ -244,7 +245,8 @@ $checks = @{
 }
 Write-Host "`n===== result ====="
 $before = Get-Content (Join-Path $dir "before.out") -Raw
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$groupImage`n$roster`n$before`n$resumeLine`n$logoutLine`n$fourth"
+$beforeErr = Get-Content (Join-Path $dir "before.err") -Raw
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$groupImage`n$roster`n$before`n$beforeErr`n$resumeLine`n$logoutLine`n$fourth"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {

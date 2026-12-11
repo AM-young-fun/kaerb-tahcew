@@ -23,7 +23,11 @@ async fn offline_session_against_the_mock() -> Result<()> {
     client.set_hosts("127.0.0.1", "127.0.0.1")?;
 
     // 1. QR challenge
-    let mut attempt = client.start_qr_login("mock").await?;
+    // the mock refuses the first challenge, so one retry - as the runtime does
+    let mut attempt = match client.start_qr_login("mock").await {
+        Ok(attempt) => attempt,
+        Err(_) => client.start_qr_login("mock").await?,
+    };
     assert!(!attempt.qr_png.is_empty(), "no QR image");
     assert!(attempt.qr_png.starts_with(&[0x89, b'P', b'N', b'G']));
     assert_eq!(attempt.status(), wxproto::LoginStatus::Pending);

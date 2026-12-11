@@ -34,7 +34,11 @@ async fn logged_in_app(mock: &Arc<Mock>) -> Result<wxapi::App> {
     assert_eq!(reloaded.device_type, device.device_type);
     client.set_device(reloaded);
 
-    let mut attempt = client.start_qr_login("api-test").await?;
+    // the mock refuses the first challenge on purpose, so retry once here too
+    let mut attempt = match client.start_qr_login("api-test").await {
+        Ok(attempt) => attempt,
+        Err(_) => client.start_qr_login("api-test").await?,
+    };
     assert_eq!(
         attempt.device.device_id, device.device_id,
         "the pinned device must be the one the challenge carries"
