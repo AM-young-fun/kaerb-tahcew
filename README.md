@@ -32,7 +32,7 @@ finally confirming the conversation carries them. Nothing else is touched, so no
 group is reached by surprise; `/api/status` shows how far the phone got.
 
 Nothing needs a phone to be *proved*, either: `scripts\rehearse.ps1` drives a real
-release binary against the offline mock and checks nineteen steps - a challenge,
+release binary against the offline mock and checks twenty steps - a challenge,
 an approval, the credential exchange, the read-only self check, four sends by path
 and one by url, a group text and its roster, the round trip, four process starts
 (one killed mid-challenge, one reusing the session, one renewing after a refusal
@@ -186,7 +186,7 @@ scriptsuild.ps1               # just build (stops a running server first)
 
 scripts\rehearse.ps1 runs the whole walkthrough against the offline mock, with no
 phone and no real challenge: it binds the mock on 127.0.0.1:80/:443, points the
-binary at it, and checks nineteen steps, including four process starts and the event stream.
+binary at it, and checks twenty steps, including four process starts and the event stream.
 
 scripts\run.ps1 -h-style options are in the file header. On Linux the scripts
 are unnecessary.
