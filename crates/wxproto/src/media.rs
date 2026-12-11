@@ -1070,8 +1070,41 @@ mod tests {
 
     #[test]
     fn percent_escapes_only_the_unreserved_set() {
-        assert_eq!(percent("a-b_c.d~e").as_slice(), b"a-b_c.d~e");
-        assert_eq!(percent("a b").as_slice(), b"a%20b");
+        // The spec's unreserved set is exactly this, and nothing else survives.
+        let unreserved: String = ('A'..='Z')
+            .chain('a'..='z')
+            .chain('0'..='9')
+            .chain("-_.!~*'()".chars())
+            .collect();
+        assert_eq!(percent(&unreserved), unreserved.as_bytes());
+        for c in " +&=/:?#[]@$,\\".chars() {
+            assert_eq!(
+                percent(&c.to_string()),
+                format!("%{:02X}", c as u32).into_bytes(),
+                "{c} must be escaped"
+            );
+        }
+        // and a multi-byte character escapes per byte, not per scalar
+        assert_eq!(percent("中"), b"%E4%B8%AD");
+        assert_eq!(percent("a b"), b"a%20b");
+    }
+
+    #[test]
+    fn cdn_touser_is_a_padded_cbc_blob_with_the_documented_prefix() {
+        // `"@cdn2_" ++ hex(AES-128-CBC(key = iv = b"wxusrname2016cdn", dest))`,
+        // and PKCS#7 is always applied - so even a 16-byte name gains a whole
+        // extra block.
+        let value = cdn_touser("peer").unwrap();
+        let hex = value.strip_prefix("@cdn2_").expect("prefix");
+        assert_eq!(hex.len(), 32, "4 bytes pad to one block");
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(hex, hex.to_lowercase());
+
+        let sixteen = cdn_touser(&"a".repeat(16)).unwrap();
+        assert_eq!(sixteen.len(), "@cdn2_".len() + 64, "a full extra block");
+        assert_ne!(cdn_touser("a").unwrap(), cdn_touser("b").unwrap());
+        // a group id is escaped by the CBC the same way
+        assert!(cdn_touser("1@chatroom").unwrap().starts_with("@cdn2_"));
     }
 
     #[test]
