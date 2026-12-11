@@ -15,8 +15,8 @@
 //! carries its own ECDH exchange and needs no session keys.
 
 use crate::business::{
-    account_keys, check_envelope, prelogin_packet, profile_for_region, split, AuthenticatedPacket,
-    Prelogin,
+    account_keys, check_envelope, prelogin_packet, profile_for_region_or_default, split,
+    AuthenticatedPacket, Prelogin,
 };
 use crate::crypto::{random, Curve, Ecdh};
 use crate::mmtls::{self, LongLink, ShortSession};
@@ -445,7 +445,12 @@ impl Client {
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let short = self.short_session().await?;
         let region = *self.inner.region.lock().unwrap();
-        let profile = profile_for_region(region)?;
+        let (profile, exact) = profile_for_region_or_default(region);
+        if !exact {
+            eprintln!(
+                "服务端报告了未知证书区域 {region}，回退到全局固定密钥 / unknown cert region, falling back"
+            );
+        }
         let prepared = Prelogin::prepare(plain, &profile, &[])?;
         let packet = prelogin_packet(&prepared, cgi, profile.version, cookie)?;
         let short_host = self.inner.short_host.lock().unwrap().clone();

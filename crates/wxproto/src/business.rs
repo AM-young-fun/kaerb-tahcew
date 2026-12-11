@@ -32,7 +32,16 @@ pub struct PublicProfile {
 }
 
 /// Pinned per-region business keys. Public data from the native client config.
+///
+/// The third entry (10001) is present in the extracted config without a region
+/// mapping, so it is only reachable through [`profile_for_region_or_default`].
 pub const BUSINESS_PINS: &[(u32, u16, &str, &str)] = &[
+    (
+        0,
+        10001,
+        "0493b4723be07a56d81e6f1994a55597ade831b78c60b8c8a9a5ad656bc10534a6ecfcd6b2504ccbc9682dc9c6f5d213bc3cc3e98a5d759747d4f9c7c46f0aa6fa",
+        "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECBoAWf0/8eRD/CJyb1StJrHOyW2W\n6gvciHuM6NfO6qhK42JN6RFlnpKYmP2NPXnww/NUTZL3NPkqYTHvCP0Jkg==\n-----END PUBLIC KEY-----\n",
+    ),
     (
         1,
         10014,
@@ -46,6 +55,19 @@ pub const BUSINESS_PINS: &[(u32, u16, &str, &str)] = &[
         "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEKayuW6LOC4vQ74qVRu25yeDLP6v2\nSqBIIdoY7iFk2k89NLjCAST9imZBpPUgHGeyDVWBvgIRHDoVW3zAfAWTKA==\n-----END PUBLIC KEY-----\n",
     ),
 ];
+
+/// Resolve the pinned profile for a reported certificate region, falling back to
+/// the global one instead of failing when the handshake names a region we have
+/// no mapping for (a redirect can land on an unexpected IDC).
+pub fn profile_for_region_or_default(region: u32) -> (PublicProfile, bool) {
+    match profile_for_region(region) {
+        Ok(profile) => (profile, true),
+        Err(_) => match profile_for_region(1) {
+            Ok(profile) => (profile, false),
+            Err(e) => panic!("region 1 must be pinned: {e}"),
+        },
+    }
+}
 
 /// Resolve the pinned profile for a reported certificate region.
 pub fn profile_for_region(region: u32) -> Result<PublicProfile> {
@@ -651,6 +673,22 @@ mod tests {
     }
 
     #[test]
+    fn unknown_region_falls_back_to_the_global_pin() {
+        let (profile, exact) = profile_for_region_or_default(1);
+        assert!(exact);
+        assert_eq!(profile.version, 10014);
+        let (profile, exact) = profile_for_region_or_default(2);
+        assert!(exact);
+        assert_eq!(profile.version, 50005);
+        // An unexpected region still yields a usable pin rather than an error.
+        let (profile, exact) = profile_for_region_or_default(99);
+        assert!(!exact);
+        assert_eq!(profile.version, 10014);
+        assert_eq!(profile.point.len(), 65);
+        assert!(profile_for_region(99).is_err());
+    }
+
+    #[test]
     fn business_pins_are_well_formed() {
         for region in [1, 2] {
             let profile = profile_for_region(region).unwrap();
@@ -660,6 +698,12 @@ mod tests {
             p256::ecdsa::VerifyingKey::from_public_key_pem(profile.signature_pem).unwrap();
         }
         assert!(profile_for_region(3).is_err());
+        // every pin in the table must parse, including the unmapped one
+        for (_, version, point, pem) in BUSINESS_PINS {
+            use p256::pkcs8::DecodePublicKey;
+            assert_eq!(hex::decode(point).unwrap().len(), 65, "pin {version}");
+            p256::ecdsa::VerifyingKey::from_public_key_pem(pem).unwrap();
+        }
     }
 
     #[test]
