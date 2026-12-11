@@ -26,7 +26,6 @@ p256.workspace = true
 p224.workspace = true
 rsa.workspace = true
 rand_core.workspace = true
-pem.workspace = true
 qrcode.workspace = true
 rqrr.workspace = true
 image.workspace = true

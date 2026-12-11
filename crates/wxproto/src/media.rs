@@ -328,9 +328,8 @@ fn cdn_touser(destination: &str) -> Result<String> {
 }
 
 /// One encrypted object: the ciphertext, its digests, and its file key.
-struct Object {
+pub struct Object {
     file_key: String,
-    aes_key: [u8; 16],
     /// Retained so digests are always over the plaintext.
     plaintext: Vec<u8>,
     ciphertext: Vec<u8>,
@@ -346,7 +345,6 @@ impl Object {
         file_key_bytes[0] &= 0x7f;
         Ok(Self {
             file_key: hex::encode(file_key_bytes),
-            aes_key,
             plaintext: plain.to_vec(),
             ciphertext: aes_128_ecb_encrypt(&aes_key, plain)?,
             plaintext_len: plain.len(),
@@ -599,7 +597,7 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
     let file_md5 = summary.file_md5_hex;
 
     let client_id = format!("{}", unix_time()?);
-    let mut fields = vec![
+    let fields = vec![
         p::bytes(1, &base_request(&state.device, state.uin, 0)?),
         p::bytes(2, &p::bytes(1, client_id.as_bytes())),
         p::bytes(3, &p::bytes(1, state.own_username.as_bytes())),

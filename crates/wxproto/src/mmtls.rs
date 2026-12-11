@@ -460,7 +460,7 @@ impl LongLink {
 
         let mut shared_x = keys[index].derive(&server.point)?;
         ensure!(shared_x.len() == 32, "unexpected P-256 secret width");
-        let mut secret = sha256(&shared_x);
+        let secret = sha256(&shared_x);
         shared_x.zeroize_fill();
 
         let mut transcript = [hello, server_record.body].concat();
