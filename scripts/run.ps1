@@ -13,6 +13,10 @@
 # The QR is printed in the console, written to .wxapi\login-qr.png, and its link
 # to .wxapi\login-link.txt. It stays scannable across restarts.
 
+# Windows lets two processes bind the same port (SO_REUSEADDR), so a second run
+# silently takes over the port while the first one's polls start failing with
+# "task was cancelled". Stopping the old one is what "run it" usually means; pass
+# -KeepExisting to run a second instance on another -Port on purpose.
 param(
     [int] $Port = 8765,
     [string] $StateDir = 'state',
@@ -25,12 +29,35 @@ param(
     [switch] $NoBuild,
     [switch] $NoVerify,
     # only the text: the media sends stay for a second, calmer pass
-    [switch] $TextOnly
+    [switch] $TextOnly,
+    [switch] $KeepExisting
 )
 
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+function Test-Port {
+    try {
+        $null = Invoke-WebRequest "http://127.0.0.1:$Port/api/status" -TimeoutSec 3 -UseBasicParsing
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+if (-not $KeepExisting) {
+    $running = Get-Process wxapi -ErrorAction SilentlyContinue
+    if ($running) {
+        if (Test-Port) {
+            Write-Host "port $Port already answers; stopping $($running.Count) wxapi.exe (use -KeepExisting to keep it)"
+        } else {
+            Write-Host "stopping $($running.Count) idle wxapi.exe so this one can bind $Port"
+        }
+        $running | Stop-Process -Force
+        Start-Sleep -Milliseconds 800
+    }
+}
 
 if (-not $NoBuild) {
     & (Join-Path $PSScriptRoot 'build.ps1') release
