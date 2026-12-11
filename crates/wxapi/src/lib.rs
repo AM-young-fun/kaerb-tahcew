@@ -1727,28 +1727,69 @@ async fn sync_loop(
     store: AccountStore,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let mut interval = Duration::from_secs(8);
+    const FAST: u64 = 8;
+    /// How long the fast cadence wins after a message arrives.
+    const FAST_TAIL: u32 = 8;
+    /// The service's own suggestion is only honoured inside this band: below,
+    /// polling that rarely would make the chat list stale; above, this process
+    /// has no push channel to fall back on.
+    const HONOUR: (u64, u64) = (8, 30);
+
+    let mut interval = Duration::from_secs(FAST);
     let mut first = true;
+    let mut fast_left = 0u32;
+    let mut hint = 0u32;
+    let mut last_heartbeat = std::time::Instant::now();
     loop {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            println!("sync 已停止（已退出登录） / sync loop stopped after logout");
+            println!("sync 已停止（已退出登录）/ sync loop stopped after logout");
             return;
         }
         tokio::time::sleep(interval).await;
         let cursor = state.lock().unwrap().cursor.clone();
+
+        // A heartbeat every five minutes carries the cursor and tells us what
+        // the service considers a polite interval.
+        if last_heartbeat.elapsed() > Duration::from_secs(300) {
+            last_heartbeat = std::time::Instant::now();
+            match client.heartbeat(&cursor).await {
+                Ok(reply) => {
+                    let asked = u64::from(reply.next_interval);
+                    if reply.next_interval != hint {
+                        hint = reply.next_interval;
+                        println!(
+                            "心跳: 服务端建议 {}s（采纳区间 {}–{}s，本机无推送通道）",
+                            asked, HONOUR.0, HONOUR.1
+                        );
+                    }
+                }
+                Err(e) => eprintln!("心跳失败 / heartbeat failed: {e:#}"),
+            }
+        }
+
         match client.sync_all(&cursor, 8).await {
             Ok((messages, cursor)) => {
                 let count = messages.len();
                 let mut guard = state.lock().unwrap();
                 guard.ingest(&messages);
-                guard.cursor = cursor;
+                guard.cursor = cursor.clone();
                 guard.persist(&store);
                 drop(guard);
                 if first || count > 0 {
                     println!("sync: {} new messages", count);
                 }
                 first = false;
-                interval = Duration::from_secs(8);
+                if count > 0 {
+                    fast_left = FAST_TAIL;
+                }
+                // Fast right after news, otherwise whatever the service asked
+                // for when that is inside the band.
+                interval = if fast_left > 0 {
+                    fast_left -= 1;
+                    Duration::from_secs(FAST)
+                } else {
+                    Duration::from_secs(u64::from(hint).clamp(HONOUR.0, HONOUR.1))
+                };
             }
             Err(e) => {
                 eprintln!("sync: {e:#}");
