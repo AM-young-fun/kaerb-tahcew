@@ -465,7 +465,59 @@ impl Client {
         plain: &[u8],
         cookie: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (reply, cookie, _code, _mode) = self.prelogin_inner(cgi, path, plain, cookie, true).await?;
+        Ok((reply, cookie))
+    }
+
+    /// As [`Self::prelogin`], but a non-zero envelope code is returned instead of
+    /// raised. Probing with a fabricated account always lands there (`-13`, the
+    /// rejection happens before any CGI runs), and the payload is still worth
+    /// reading - its shape is what a decoder has to handle.
+    pub async fn prelogin_probe_code(
+        &self,
+        cgi: u16,
+        path: &str,
+        plain: &[u8],
+        cookie: &[u8],
+    ) -> Result<(Vec<u8>, i32, u32)> {
+        let (reply, _cookie, code, mode) = self
+            .prelogin_inner(cgi, path, plain, cookie, false)
+            .await?;
+        Ok((reply, code, mode))
+    }
+
+    /// Post a short-link packet, retrying once on a transport failure.
+    ///
+    /// Observed live: `short.weixin.qq.com` resolved to a `198.18.x.x` fake
+    /// address (a TUN proxy) and one connect timed out. The ticket is dropped
+    /// first, so the retry re-handshakes instead of reusing a session the
+    /// failure may have invalidated.
+    async fn exchange(
+        &self,
+        path: &str,
+        packet: &[u8],
+        short_host: &str,
+    ) -> Result<Vec<u8>> {
         let short = self.short_session().await?;
+        match mmtls::short_exchange(&short, short_host, path, packet, self.inner.timeout).await {
+            Ok(reply) => Ok(reply),
+            Err(first) => {
+                eprintln!("[net] 短连接失败，重试一次 / short link failed, retrying once: {first:#}");
+                self.invalidate_ticket();
+                let short = self.short_session().await?;
+                mmtls::short_exchange(&short, short_host, path, packet, self.inner.timeout).await
+            }
+        }
+    }
+
+    async fn prelogin_inner(
+        &self,
+        cgi: u16,
+        path: &str,
+        plain: &[u8],
+        cookie: &[u8],
+        strict: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>, i32, u32)> {
         let region = *self.inner.region.lock().unwrap();
         let (profile, exact) = profile_for_region_or_default(region);
         if !exact {
@@ -476,10 +528,11 @@ impl Client {
         let prepared = Prelogin::prepare(plain, &profile, &[])?;
         let packet = prelogin_packet(&prepared, cgi, profile.version, cookie)?;
         let short_host = self.inner.short_host.lock().unwrap().clone();
-        let reply = mmtls::short_exchange(&short, &short_host, path, &packet, self.inner.timeout)
-        .await?;
+        let reply = self.exchange(path, &packet, &short_host).await?;
         let envelope = split(&reply)?;
-        check_envelope(&envelope)?;
+        if strict {
+            check_envelope(&envelope)?;
+        }
         // The number in the header is advisory: the service routes on the URL
         // path (verified live - sending an arbitrary number still reaches the
         // CGI) and answers with its *own* canonical number for that path. So a
@@ -491,31 +544,28 @@ impl Client {
                 envelope.cgi
             );
         }
-        ensure!(envelope.encryption == 12, "unexpected prelogin response policy");
+        if strict {
+            ensure!(envelope.encryption == 12, "unexpected prelogin response policy");
+        }
         let cookie = envelope.cookie.clone();
-        Ok((prepared.decrypt_reply(&envelope.payload)?, cookie))
+        let code = envelope.return_code as i32;
+        // The service answers an unauthenticated call to an authenticated CGI in
+        // its own mode, so fall back to the raw payload rather than giving up.
+        let body = if envelope.encryption == 12 {
+            prepared.decrypt_reply(&envelope.payload)?
+        } else {
+            envelope.payload.clone()
+        };
+        Ok((body, cookie, code, u32::from(envelope.encryption)))
     }
 
     /// One authenticated request.
     pub async fn rpc(&self, cgi: u16, path: &str, body: &[u8]) -> Result<Vec<u8>> {
         let state = self.require_account()?;
-        let short = self.short_session().await?;
         let packet = AuthenticatedPacket::prepare(&state, cgi, body)?;
-        let reply = match mmtls::short_exchange(
-            &short,
-            &state.short_host,
-            path,
-            &packet.packet,
-            self.inner.timeout,
-        )
-        .await
-        {
-            Ok(reply) => reply,
-            Err(error) => {
-                self.invalidate_ticket();
-                return Err(error);
-            }
-        };
+        let reply = self
+            .exchange(path, &packet.packet, &state.short_host)
+            .await?;
         let (plain, cookie) = packet.decode_reply(&reply)?;
         if !cookie.is_empty() {
             self.set_cookie(cookie);
