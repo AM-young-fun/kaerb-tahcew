@@ -32,6 +32,14 @@ impl AccountStore {
         &self.root
     }
 
+    /// A fresh `--state-dir` does not exist yet and `std::fs::write` does not
+    /// create it, so every save used to fail silently until something else made
+    /// the directory.
+    fn ensure_root(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        Ok(())
+    }
+
     pub fn account_path(&self) -> PathBuf {
         self.root.join("account.json")
     }
@@ -42,6 +50,7 @@ impl AccountStore {
 
     /// Persist the secrets. The file contains session keys, so treat it as such.
     pub fn save_account(&self, state: &AccountState) -> Result<()> {
+        self.ensure_root()?;
         std::fs::create_dir_all(&self.root)?;
         let json = serde_json::to_vec_pretty(state)?;
         let tmp = self.account_path().with_extension("tmp");
@@ -64,6 +73,7 @@ impl AccountStore {
     }
 
     pub fn save_device(&self, device: &crate::client::DeviceProfile) -> Result<()> {
+        self.ensure_root()?;
         let json = serde_json::to_vec_pretty(device)?;
         let path = self.device_path();
         let tmp = path.with_extension("json.tmp");
@@ -82,6 +92,7 @@ impl AccountStore {
     }
 
     pub fn save_qr(&self, qr: &crate::client::PendingQr) -> Result<()> {
+        self.ensure_root()?;
         std::fs::create_dir_all(&self.root)?;
         let tmp = self.pending_qr_path().with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(qr)?)?;
@@ -104,6 +115,7 @@ impl AccountStore {
     /// Persist a phone-approved login whose credential exchange has not
     /// succeeded yet, so a retry costs no new scan.
     pub fn save_pending(&self, pending: &crate::client::PendingAuth) -> Result<()> {
+        self.ensure_root()?;
         std::fs::create_dir_all(&self.root)?;
         let tmp = self.pending_auth_path().with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(pending)?)?;
@@ -124,6 +136,7 @@ impl AccountStore {
     }
 
     pub fn save_state(&self, state: &LocalState) -> Result<()> {
+        self.ensure_root()?;
         std::fs::create_dir_all(&self.root)?;
         let json = serde_json::to_vec_pretty(state)?;
         let tmp = self.state_path().with_extension("tmp");

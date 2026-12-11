@@ -586,6 +586,35 @@ async fn run_qr_login(
     Ok(())
 }
 
+/// The installation device, loaded from the state dir or created once.
+///
+/// A requested device type is applied to it rather than bypassed: the pinned
+/// profile would otherwise make `--device-type` a silent no-op after the first
+/// run, since the profile comes from disk and never goes through
+/// `DeviceProfile::generate`.
+pub fn pinned_device(
+    store: &AccountStore,
+    requested_type: Option<&str>,
+) -> Result<wxproto::client::DeviceProfile> {
+    let mut device = match store.load_device() {
+        Some(device) => device,
+        None => {
+            let device = wxproto::client::DeviceProfile::generate()?;
+            let _ = store.save_device(&device);
+            device
+        }
+    };
+    if let Some(kind) = requested_type {
+        let kind = kind.trim();
+        if !kind.is_empty() && device.device_type != kind {
+            println!("固定设备类型改为 {kind} 并落盘 / pinned device type updated");
+            device.device_type = kind.to_string();
+            let _ = store.save_device(&device);
+        }
+    }
+    Ok(device)
+}
+
 /// Render one challenge to the console and remember its PNG for `GET /api/qr`.
 fn show_qr(
     attempt: &wxproto::client::LoginAttempt,
@@ -1277,14 +1306,7 @@ pub async fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
     // The installation device is pinned before anything else, so every QR
     // challenge and every restart reports the same identity.
-    let device = match store.load_device() {
-        Some(device) => device,
-        None => {
-            let device = wxproto::client::DeviceProfile::generate()?;
-            let _ = store.save_device(&device);
-            device
-        }
-    };
+    let device = pinned_device(&store, cli.device_type.as_deref())?;
     println!(
         "设备标识 / device id: {}…（{}，已随 state 目录固定）",
         device
