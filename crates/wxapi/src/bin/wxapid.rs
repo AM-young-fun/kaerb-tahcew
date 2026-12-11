@@ -143,6 +143,14 @@ async fn main() -> anyhow::Result<()> {
         println!("resumed {resumed} bound session(s) from {}", db_path.display());
     }
 
+    let secret_set = std::env::var("WXAPI_MOCHI_SECRET").is_ok_and(|v| v.len() >= 16);
+    let session_set = std::env::var("WXAPI_MOCHI_SESSION").is_ok_and(|v| !v.is_empty());
+    if secret_set != session_set {
+        eprintln!(
+            "warn: mochi bridge is off - set both WXAPI_MOCHI_SECRET (16+ chars) and \
+             WXAPI_MOCHI_SESSION; /mochi/* will answer 503 until then"
+        );
+    }
     if let Some(mochi) = &mochi {
         println!(
             "mochi bridge enabled: session {} (callback: {})",
@@ -571,27 +579,41 @@ async fn sync_now(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json
 /// Check `X-Mochi-Timestamp` / `X-Mochi-Signature` against the configured
 /// secret. Mochi signs `<timestamp>.<raw body>`; the raw bytes matter, so the
 /// handlers take `Bytes`, never `Json`.
-fn mochi_check(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<(), StatusCode> {
+fn mochi_check(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<(), ApiError> {
     let Some(mochi) = ctx.mochi.as_ref() else {
-        return Err(StatusCode::NOT_FOUND);
+        // Distinct from 404 on purpose: 404 means "this build has no /mochi
+        // routes", 503 means "the routes are here but the bridge is off".
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mochi bridge is not configured: set WXAPI_MOCHI_SECRET (16+ chars) and WXAPI_MOCHI_SESSION".into(),
+        ));
     };
     let timestamp = headers
         .get("x-mochi-timestamp")
         .and_then(|v| v.to_str().ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing x-mochi-timestamp".into()))?;
     let signature = headers
         .get("x-mochi-signature")
         .and_then(|v| v.to_str().ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let sent: i64 = timestamp.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing x-mochi-signature".into()))?;
+    let sent: i64 = timestamp
+        .parse()
+        .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "bad x-mochi-timestamp".into()))?;
     let now_ms: i64 = now_millis().parse().unwrap_or(0);
     if (now_ms - sent).abs() > 5 * 60 * 1000 {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "timestamp is more than 5 minutes off".into(),
+        ));
     }
-    let raw = std::str::from_utf8(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let raw = std::str::from_utf8(body)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "body is not UTF-8".into()))?;
     let expected = mochi_sign(&mochi.secret, timestamp, raw);
     if !constant_time_eq(signature, &expected) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "signature mismatch".into(),
+        ));
     }
     Ok(())
 }
@@ -600,7 +622,7 @@ async fn mochi_login(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, ApiError> {
     mochi_check(&ctx, &headers, &body)?;
     let name = ctx
         .mochi
@@ -617,7 +639,7 @@ async fn mochi_ping(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, ApiError> {
     mochi_check(&ctx, &headers, &body)?;
     Ok(Json(json!({ "ok": true, "version": 1, "bot": "mochi" })))
 }
@@ -639,7 +661,7 @@ async fn mochi_send(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    mochi_check(&ctx, &headers, &body).map_err(|s| ApiError(s, "bad mochi signature".into()))?;
+    mochi_check(&ctx, &headers, &body)?;
     let parsed: MochiSendBody = serde_json::from_slice(&body)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("bad body: {e}")))?;
     let session = mochi_session(&ctx)?;
@@ -674,7 +696,7 @@ async fn mochi_send_image(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    mochi_check(&ctx, &headers, &body).map_err(|s| ApiError(s, "bad mochi signature".into()))?;
+    mochi_check(&ctx, &headers, &body)?;
     let parsed: MochiImageBody = serde_json::from_slice(&body)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("bad body: {e}")))?;
     let session = mochi_session(&ctx)?;
