@@ -1240,6 +1240,15 @@ pub async fn main() -> Result<()> {
         shutdown: shutdown.clone(),
     };
 
+    // Watch the state dir as well, so a session another copy of this binary
+    // writes is picked up instead of needing a restart.
+    {
+        let client = client.clone();
+        let store = store.clone();
+        let state = state.clone();
+        tokio::spawn(async move { watch_account(client, store, state).await });
+    }
+
     // Serve first, log in in the background: the API is reachable while the
     // user is still walking to their phone.
     {
@@ -1470,6 +1479,48 @@ fn wire_time() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// Adopt a session that appears in the state dir while we are running.
+///
+/// Two things write there: our own `secautoauth` renewal, and - when a second
+/// copy of this binary shares the directory - the other process completing a
+/// login. Without this, whichever process the user happened to scan stays the
+/// only one that is logged in, and a restart is the only way to notice.
+///
+/// Read-only by design: it does not send, so adopting a session that the other
+/// process already verified cannot produce a second text.
+async fn watch_account(client: Client, store: AccountStore, state: Arc<Mutex<LocalState>>) {
+    let mut observed: Option<(u32, Vec<u8>)> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let Ok(disk) = store.load_account() else {
+            continue;
+        };
+        let fingerprint = (disk.uin, disk.session_key.clone());
+        if observed.as_ref() == Some(&fingerprint) {
+            continue;
+        }
+        observed = Some(fingerprint.clone());
+        let current = client.account().map(|a| (a.uin, a.session_key.clone()));
+        if current.as_ref() == Some(&fingerprint) {
+            continue;
+        }
+        let fresh = current.is_none();
+        let (uin, own) = (disk.uin, disk.own_username.clone());
+        if let Err(e) = client.adopt(disk) {
+            eprintln!("接管会话失败 / cannot adopt the session: {e:#}");
+            continue;
+        }
+        if fresh {
+            println!(
+                "接管了别处写入的会话 / adopted a session written elsewhere: uin={uin} 账号={own}（未重复发消息）"
+            );
+            *state.lock().unwrap() = LocalState::load(&store, &own);
+            self_check(&client, &state, &store).await;
+        }
+    }
+}
+
 
 /// One gentle sync, then a deliberately slow poller: the account is shared with
 /// the official client, so we should not hammer the server.
