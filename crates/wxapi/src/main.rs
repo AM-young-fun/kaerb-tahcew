@@ -328,9 +328,16 @@ async fn run_qr_login(
     // dies without saying so. The PNG and the link file therefore stay put.
     let refresh_every = Duration::from_secs(900);
     let mut refreshed_at = std::time::Instant::now();
-    // A replaced challenge stays scannable on the phone for a while, so keep
-    // polling it: otherwise a scan that lands on the previous QR is lost.
-    let mut previous: Option<wxproto::LoginAttempt> = None;
+    // A challenge lives only about three minutes and a replaced one stays
+    // scannable for a while after that. Keep the recent ring pollable, at a
+    // slower cadence, so scanning an image the user opened minutes ago still
+    // works instead of silently failing.
+    const RING: usize = 6;
+    const RING_POLL_EVERY: Duration = Duration::from_secs(3);
+    const CURRENT_POLL_EVERY: Duration = Duration::from_millis(3000);
+    let mut ring: Vec<wxproto::LoginAttempt> = Vec::new();
+    let mut ring_cursor = 0usize;
+    let mut ring_polled_at = std::time::Instant::now();
     let mut attempt = loop {
         if std::time::Instant::now() > deadline {
             anyhow::bail!("login timed out");
@@ -345,7 +352,10 @@ async fn run_qr_login(
                     {
                         eprintln!("cannot persist the challenge: {e:#}");
                     }
-                    previous = Some(std::mem::replace(&mut attempt, next));
+                    ring.push(std::mem::replace(&mut attempt, next));
+                    if ring.len() > RING {
+                        ring.remove(0);
+                    }
                     show_qr(&attempt, app_qr, link_holder);
                 }
                 Err(e) => eprintln!("re-request QR: {e:#}"),
@@ -355,7 +365,7 @@ async fn run_qr_login(
         match client.poll_login(&mut attempt).await {
             Ok(LoginStatus::Approved) => break attempt,
             Ok(LoginStatus::Scanned) => std::thread::sleep(Duration::from_millis(1200)),
-            Ok(LoginStatus::Pending) => std::thread::sleep(Duration::from_millis(2000)),
+            Ok(LoginStatus::Pending) => std::thread::sleep(CURRENT_POLL_EVERY),
             Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
                 println!("二维码失效，重新获取 / QR expired, requesting a new one");
                 attempt = client.start_qr_login(&computer_name).await?;
@@ -388,22 +398,33 @@ async fn run_qr_login(
                 std::thread::sleep(Duration::from_millis(2500));
             }
         }
-        // A scan may have landed on the challenge we just replaced.
-        if let Some(old) = previous.as_mut() {
-            match client.poll_login(old).await {
+        // A scan may have landed on any recently replaced challenge. Poll one
+        // entry per tick, round robin, so every entry is revisited regularly
+        // without extra request pressure.
+        if !ring.is_empty() && ring_polled_at.elapsed() >= RING_POLL_EVERY {
+            ring_polled_at = std::time::Instant::now();
+            let index = ring_cursor % ring.len();
+            match client.poll_login(&mut ring[index]).await {
                 Ok(LoginStatus::Approved) => {
-                    println!("上一张二维码被扫码并确认 / previous challenge approved");
-                    break previous.take().unwrap();
+                    println!(
+                        "较早的一张二维码被扫码并确认（环内第 {} / 共 {}）/ older challenge approved",
+                        index + 1,
+                        ring.len()
+                    );
+                    break ring.remove(index);
                 }
-                Ok(LoginStatus::Rejected | LoginStatus::Expired) => previous = None,
+                Ok(LoginStatus::Rejected | LoginStatus::Expired) => {
+                    ring.remove(index);
+                }
                 Ok(_) => {}
                 Err(e) => {
                     let text = e.to_string();
                     if text.contains("-2007") || text.contains("-2008") {
-                        previous = None;
+                        ring.remove(index);
                     }
                 }
             }
+            ring_cursor = ring_cursor.wrapping_add(1);
         }
     };
 
@@ -457,6 +478,9 @@ fn show_qr(
     let _ = std::fs::write(app_qr_dir().join("login-link.txt"), format!("{link}\n"));
     *link_holder.lock().unwrap() = Some(link);
     let _ = std::fs::write(app_qr_dir().join("login-qr.png"), &attempt.qr_png);
+    if let Some((Some(content), _)) = qr::console_qr(&attempt.qr_png).ok() {
+        let _ = std::fs::write(app_qr_dir().join("login-qr-content.txt"), format!("{content}\n"));
+    }
     println!(
         "二维码 PNG / QR png: {}",
         app_qr_dir().join("login-qr.png").display()
