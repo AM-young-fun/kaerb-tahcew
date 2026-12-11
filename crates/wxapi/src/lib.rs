@@ -1275,6 +1275,28 @@ pub async fn main() -> Result<()> {
 
     let own = client.account().map(|a| a.own_username).unwrap_or_default();
     let state = Arc::new(Mutex::new(LocalState::load(&store, &own)));
+    // The installation device is pinned before anything else, so every QR
+    // challenge and every restart reports the same identity.
+    let device = match store.load_device() {
+        Some(device) => device,
+        None => {
+            let device = wxproto::client::DeviceProfile::generate()?;
+            let _ = store.save_device(&device);
+            device
+        }
+    };
+    println!(
+        "设备标识 / device id: {}…（{}，已随 state 目录固定）",
+        device
+            .device_id
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        device.device_type
+    );
+    client.set_device(device);
+
     let verify_cfg = (
         cli.verify,
         cli.contact.clone(),

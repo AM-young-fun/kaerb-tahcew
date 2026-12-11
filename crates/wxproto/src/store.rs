@@ -57,6 +57,26 @@ impl AccountStore {
         Ok(state)
     }
 
+    /// The installation device, kept outside the account so it is stable before
+    /// any login - the client's own identity is meant to persist.
+    pub fn device_path(&self) -> PathBuf {
+        self.root.join("device.json")
+    }
+
+    pub fn save_device(&self, device: &crate::client::DeviceProfile) -> Result<()> {
+        let json = serde_json::to_vec_pretty(device)?;
+        let path = self.device_path();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub fn load_device(&self) -> Option<crate::client::DeviceProfile> {
+        let raw = std::fs::read(self.device_path()).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
     pub fn pending_qr_path(&self) -> PathBuf {
         self.root.join("pending-qr.json")
     }

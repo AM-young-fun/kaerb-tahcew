@@ -343,6 +343,8 @@ struct Inner {
     handshake: tokio::sync::Mutex<()>,
     /// Port bound for the LAN risk proof, once the server asks for one.
     lan_port: Mutex<Option<u16>>,
+    /// The installation device, used until an account supplies its own.
+    device: Mutex<Option<DeviceProfile>>,
 }
 
 /// Cheap-to-clone handle over one account.
@@ -363,6 +365,7 @@ impl Client {
                 region: Mutex::new(1),
                 handshake: tokio::sync::Mutex::new(()),
                 lan_port: Mutex::new(None),
+                device: Mutex::new(None),
             }),
         }
     }
@@ -372,6 +375,24 @@ impl Client {
         let client = Self::new(timeout);
         *client.inner.account.lock().unwrap() = Some(state);
         Ok(client)
+    }
+
+    /// Remember the installation device, so a restart - or the next challenge
+    /// refresh - reports the same identity to the service instead of a new one
+    /// every few minutes.
+    pub fn set_device(&self, device: DeviceProfile) {
+        *self.inner.device.lock().unwrap() = Some(device);
+    }
+
+    /// The account's device, else the pinned one, else a fresh profile.
+    fn device(&self) -> Result<DeviceProfile> {
+        if let Some(state) = self.account() {
+            return Ok(state.device);
+        }
+        if let Some(device) = self.inner.device.lock().unwrap().clone() {
+            return Ok(device);
+        }
+        DeviceProfile::generate()
     }
 
     pub fn account(&self) -> Option<AccountState> {
@@ -591,10 +612,7 @@ impl Client {
 
     /// Ask for a QR challenge; the PNG bytes are what the user scans.
     pub async fn start_qr_login(&self, computer_name: &str) -> Result<LoginAttempt> {
-        let device = match self.account() {
-            Some(state) => state.device.clone(),
-            None => DeviceProfile::generate()?,
-        };
+        let device = self.device()?;
         let request = wire::qr_request(&device, computer_name)?;
         let (reply, cookie) = self
             .prelogin(502, "/cgi-bin/micromsg-bin/getloginqrcode", &request, &[])

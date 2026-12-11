@@ -22,7 +22,23 @@ async fn logged_in_app(mock: &Arc<Mock>) -> Result<wxapi::App> {
     std::env::set_var("WXPROTO_PIN_OVERRIDE_PEM", mock.longterm_pem.clone());
     let client = Client::new(Duration::from_secs(10));
     client.set_hosts("127.0.0.1", "127.0.0.1")?;
+
+    // The installation device is pinned through the store, so a challenge and a
+    // restart report the same identity instead of a new one every few minutes.
+    let root = std::env::temp_dir().join("wxapi-api-test");
+    let store = wxproto::store::AccountStore::new(&root);
+    let device = wxproto::client::DeviceProfile::generate()?;
+    store.save_device(&device)?;
+    let reloaded = store.load_device().expect("device round trip");
+    assert_eq!(reloaded.device_id, device.device_id);
+    assert_eq!(reloaded.device_type, device.device_type);
+    client.set_device(reloaded);
+
     let mut attempt = client.start_qr_login("api-test").await?;
+    assert_eq!(
+        attempt.device.device_id, device.device_id,
+        "the pinned device must be the one the challenge carries"
+    );
     for _ in 0..10 {
         if client.poll_login(&mut attempt).await? == LoginStatus::Approved {
             break;
@@ -31,8 +47,6 @@ async fn logged_in_app(mock: &Arc<Mock>) -> Result<wxapi::App> {
     let account = client.complete_login(&mut attempt).await?;
     assert_eq!(account.own_username, OWN_USERNAME);
 
-    let root = std::env::temp_dir().join("wxapi-api-test");
-    let store = wxproto::store::AccountStore::new(&root);
     store.save_account(&account)?;
     let state = Arc::new(Mutex::new(wxapi::LocalState::default()));
     state.lock().unwrap().own_username = account.own_username.clone();
