@@ -39,6 +39,28 @@ async fn logged_in_app(mock: &Arc<Mock>) -> Result<wxapi::App> {
     Ok(wxapi::App::new(client, store, state))
 }
 
+/// As `raw`, but also returns the response head so headers can be checked.
+async fn raw_full(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let head = text.split("\r\n\r\n").next().unwrap_or("").to_string();
+    Ok((status, head))
+}
+
 #[tokio::test]
 async fn handlers_work_against_the_mock() -> Result<()> {
     let mock = Arc::new(Mock::new()?);
@@ -186,7 +208,9 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     assert_eq!(wxapi::status(State(app.clone())).await.0["login_link"], Value::Null);
     app.qr_png.lock().unwrap().replace(attempt.qr_png.clone());
     *app.login_link.lock().unwrap() = Some(attempt.login_link());
-    assert_eq!(wxapi::qr_png_handler(State(app.clone())).await.unwrap(), attempt.qr_png);
+    let (headers, bytes) = wxapi::qr_png_handler(State(app.clone())).await.unwrap();
+    assert_eq!(headers[0].1, "image/png", "so a browser shows it, not downloads it");
+    assert_eq!(bytes, attempt.qr_png);
     let link = wxapi::status(State(app.clone())).await.0["login_link"].clone();
     assert_eq!(link.as_str().unwrap(), attempt.login_link());
     assert!(link.as_str().unwrap().starts_with("https://login.weixin.qq.com/l/"));
@@ -254,6 +278,14 @@ async fn handlers_work_against_the_mock() -> Result<()> {
     let (status, body) = raw(port, "GET", "/", None).await?;
     assert_eq!(status, 200);
     assert!(body.contains("wxapi"));
+
+    let (status, _body) = raw(port, "GET", "/api/qr", None).await?;
+    assert_eq!(status, 200, "the QR asset is served");
+    let (_, head) = raw_full(port, "GET", "/api/qr", None).await?;
+    assert!(
+        head.to_ascii_lowercase().contains("content-type: image/png"),
+        "header said: {head}"
+    );
 
     let (status, body) = raw(port, "GET", "/api/status", None).await?;
     assert_eq!(status, 200);
