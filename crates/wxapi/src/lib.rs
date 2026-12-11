@@ -49,6 +49,9 @@ pub struct App {
     pub qr_png: Arc<Mutex<Option<Vec<u8>>>>,
     /// Current challenge link, so a headless caller can still act on it.
     pub login_link: Arc<Mutex<Option<String>>>,
+    /// Set by a clean logout so the sync loop stops instead of retrying a dead
+    /// session every 20 seconds forever.
+    pub shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl App {
@@ -59,6 +62,7 @@ impl App {
             state,
             qr_png: Arc::new(Mutex::new(None)),
             login_link: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -643,6 +647,30 @@ fn app_qr_dir() -> PathBuf {
 // handlers
 // ---------------------------------------------------------------------------
 
+/// Log out for real: tell the service, then forget the credentials locally.
+/// Without this the phone keeps listing this client as a logged-in device and
+/// the saved session stays on disk.
+pub async fn logout(State(app): State<App>) -> Json<Value> {
+    let server = app.client.logout().await;
+    let (confirmed, error) = match &server {
+        Ok(()) => (true, Value::Null),
+        Err(e) => (false, json!(format!("{e:#}"))),
+    };
+    app.client.forget_account();
+    let removed = std::fs::remove_file(app.store.account_path()).is_ok();
+    app.store.clear_qr();
+    app.store.clear_pending();
+    *app.state.lock().unwrap() = LocalState::default();
+    app.shutdown
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    Json(json!({
+        "logged_out": true,
+        "server_confirmed": confirmed,
+        "error": error,
+        "credentials_removed": removed,
+    }))
+}
+
 pub async fn status(State(app): State<App>) -> Json<Value> {
     let account = app.client.account();
     let state = app.state.lock().unwrap().clone();
@@ -1072,6 +1100,8 @@ struct Cli {
     short_host: Option<String>,
     /// Device name shown on the phone. Default: a random "<Name>'s MacBookPro".
     device_name: Option<String>,
+    /// 设备类型 reported in every request. Default: the Linux profile.
+    device_type: Option<String>,
     /// After login: read-only self check, then one text to `contact`.
     verify: bool,
     contact: String,
@@ -1085,6 +1115,7 @@ fn parse_cli() -> Cli {
     let mut long_host = None;
     let mut short_host = None;
     let mut device_name = None;
+    let mut device_type = None;
     let mut verify = false;
     let mut contact = "测试联系人".to_string();
     let mut media = None;
@@ -1112,6 +1143,10 @@ fn parse_cli() -> Cli {
                 device_name = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--device-type" if i + 1 < args.len() => {
+                device_type = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--verify" => {
                 verify = true;
                 i += 1;
@@ -1127,7 +1162,7 @@ fn parse_cli() -> Cli {
             "--help" | "-h" => {
                 println!(
                     "wxapi [--state-dir DIR] [--port PORT] [--long-host H] [--short-host H]\n\
-                     \t[--device-name NAME] [--verify] [--contact NAME] [--media IMAGE]"
+                     \t[--device-name NAME] [--device-type TYPE] [--verify] [--contact NAME] [--media IMAGE]"
                 );
                 std::process::exit(0);
             }
@@ -1143,6 +1178,7 @@ fn parse_cli() -> Cli {
         long_host,
         short_host,
         device_name,
+        device_type,
         verify,
         contact,
         media,
@@ -1168,6 +1204,10 @@ fn enable_utf8_console() {
 pub async fn main() -> Result<()> {
     enable_utf8_console();
     let cli = parse_cli();
+    if let Some(kind) = cli.device_type.clone() {
+        wxproto::client::set_default_device_type(&kind)?;
+        println!("设备类型 / device type: {kind}（下一次登录生效）");
+    }
     let name = resolve_device_name(&cli.state_dir, cli.device_name.clone());
     set_device_name(&name);
     println!("设备名 / device name: {name}");
@@ -1190,12 +1230,14 @@ pub async fn main() -> Result<()> {
     let verify_cfg = (cli.verify, cli.contact.clone(), cli.media.clone());
     let qr_png = Arc::new(Mutex::new(None::<Vec<u8>>));
     let login_link = Arc::new(Mutex::new(None::<String>));
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let app = App {
         client: client.clone(),
         store: store.clone(),
         state: state.clone(),
         qr_png: qr_png.clone(),
         login_link: login_link.clone(),
+        shutdown: shutdown.clone(),
     };
 
     // Serve first, log in in the background: the API is reachable while the
@@ -1224,7 +1266,7 @@ pub async fn main() -> Result<()> {
             } else {
                 self_check(&client, &state, &store).await;
             }
-            sync_loop(client, state, store).await;
+            sync_loop(client, state, store, shutdown).await;
         });
     }
 
@@ -1243,6 +1285,7 @@ pub async fn main() -> Result<()> {
         .route("/api/send/video", post(send_video))
         .route("/api/send/voice", post(send_voice))
         .route("/api/probe/image", post(probe_image))
+        .route("/api/logout", post(logout))
         .with_state(app);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -1430,10 +1473,19 @@ fn wire_time() -> u64 {
 
 /// One gentle sync, then a deliberately slow poller: the account is shared with
 /// the official client, so we should not hammer the server.
-async fn sync_loop(client: Client, state: Arc<Mutex<LocalState>>, store: AccountStore) {
+async fn sync_loop(
+    client: Client,
+    state: Arc<Mutex<LocalState>>,
+    store: AccountStore,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) {
     let mut interval = Duration::from_secs(8);
     let mut first = true;
     loop {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            println!("sync 已停止（已退出登录） / sync loop stopped after logout");
+            return;
+        }
         tokio::time::sleep(interval).await;
         let cursor = state.lock().unwrap().cursor.clone();
         match client.sync_all(&cursor, 8).await {
