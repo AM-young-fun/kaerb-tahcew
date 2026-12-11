@@ -21,6 +21,7 @@
 //! contact display name / remark, which is resolved against the address book.
 
 use anyhow::{Context, Result};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -32,12 +33,17 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt as _;
 
 use wxproto::client::{Client, LoginStatus};
 use wxproto::media::{self, StoredChat, StoredContact, StoredMessage};
 use wxproto::{qr, AccountStore};
+
+pub mod fetch;
 
 /// Everything a handler needs. Public so a test can drive a handler directly,
 /// which avoids pulling a whole HTTP client into the dev-dependencies.
@@ -59,6 +65,9 @@ pub struct App {
     /// row. A long-running process needs a way to say "the session is alive".
     pub last_sync: Arc<std::sync::atomic::AtomicU64>,
     pub sync_failures: Arc<std::sync::atomic::AtomicU32>,
+    /// Every message the sync loop stores is published here; `GET /api/events`
+    /// is a subscriber.
+    pub events: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl App {
@@ -73,6 +82,7 @@ impl App {
             login_phase: Arc::new(Mutex::new(None)),
             last_sync: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sync_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            events: tokio::sync::broadcast::channel(512).0,
         }
     }
 }
@@ -125,7 +135,8 @@ impl LocalState {
     }
 
     /// Fold newly synced messages into the session list.
-    fn ingest(&mut self, messages: &[wxproto::wire::AddMessage]) {
+    fn ingest(&mut self, messages: &[wxproto::wire::AddMessage]) -> Vec<StoredMessage> {
+        let mut fresh: Vec<StoredMessage> = Vec::new();
         for message in messages {
             // A Type 51 control is not a message: it says the *other* side read
             // this conversation, and is the only thing that clears unread.
@@ -180,20 +191,23 @@ impl LocalState {
                 }
                 entry.display = display;
             }
-            self.messages.push(StoredMessage {
+            let stored = StoredMessage {
                 peer: peer.clone(),
                 from: message.from.clone(),
                 outgoing,
                 message_type: message.message_type,
                 text,
                 at: message.created_at,
-            });
+            };
+            fresh.push(stored.clone());
+            self.messages.push(stored);
         }
         if self.messages.len() > 5000 {
             let drop_count = self.messages.len() - 5000;
             self.messages.drain(..drop_count);
         }
         self.chats.sort_by_key(|c| std::cmp::Reverse(c.last_at));
+        fresh
     }
 
     fn display_for(&self, peer: &str) -> String {
@@ -736,6 +750,29 @@ pub async fn logout(State(app): State<App>) -> Json<Value> {
     }))
 }
 
+/// Live feed of everything the sync loop stores: one SSE event per message.
+///
+///     curl -N http://127.0.0.1:8765/api/events
+///
+/// The first event is `ready`; each message follows as `message` with the same
+/// fields as `GET /api/messages`. `lagged` means a slow reader missed events -
+/// fall back to `/api/messages` for the gap.
+pub async fn events(
+    State(app): State<App>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let ready = tokio_stream::once(Ok(Event::default()
+        .event("ready")
+        .data(json!({ "ok": true, "logged_in": app.client.account().is_some() }).to_string())));
+    let live = BroadcastStream::new(app.events.subscribe()).map(|item| {
+        let payload = match item {
+            Ok(value) => value.to_string(),
+            Err(_) => json!({ "type": "lagged" }).to_string(),
+        };
+        Ok(Event::default().event("message").data(payload))
+    });
+    Sse::new(ready.chain(live)).keep_alive(KeepAlive::default())
+}
+
 pub async fn status(State(app): State<App>) -> Json<Value> {
     let account = app.client.account();
     let last_at = app.last_sync.load(std::sync::atomic::Ordering::Relaxed);
@@ -1043,10 +1080,18 @@ pub async fn send_text(
 
 #[derive(Deserialize)]
 pub struct ProbeBody {
-    pub path: String,
+    /// Upload this local file…
+    #[serde(default)]
+    pub path: Option<String>,
+    /// …or download this URL first, the same way the send handlers do.
+    #[serde(default)]
+    pub url: Option<String>,
     /// Destination only affects the CDN `touser`; any identity works.
     #[serde(default)]
     pub to: Option<String>,
+    /// Keep the downloaded copy.
+    #[serde(default)]
+    pub keep: bool,
 }
 
 /// Upload the media and report what the CDN returned, sending no message.
@@ -1062,20 +1107,60 @@ pub async fn probe_image(
             .map(|a| a.own_username)
             .ok_or_else(|| (StatusCode::BAD_GATEWAY, "not logged in".into()))?,
     };
-    let report = media::probe_image(&app.client, &to, PathBuf::from(&body.path).as_path())
+    let media_body = MediaBody {
+        to: String::new(),
+        path: body.path.clone(),
+        url: body.url.clone(),
+        seconds: None,
+        duration_ms: None,
+        keep: body.keep,
+    };
+    let (path, temporary) = media_source(&app, &media_body).await?;
+    let report = media::probe_image(&app.client, &to, path.as_path())
         .await
-        .map_err(err)?;
+        .map_err(err);
+    if temporary {
+        let _ = std::fs::remove_file(&path);
+    }
+    let report = report?;
     Ok(Json(json!({ "to": to, "report": report })))
 }
 
 #[derive(Deserialize)]
 pub struct MediaBody {
     pub to: String,
-    pub path: String,
+    /// A local file…
+    #[serde(default)]
+    pub path: Option<String>,
+    /// …or a URL the service downloads into `<state-dir>/incoming/` first.
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub seconds: Option<u32>,
     #[serde(default)]
     pub duration_ms: Option<u32>,
+    /// Keep the downloaded copy instead of deleting it after the send.
+    #[serde(default)]
+    pub keep: bool,
+}
+
+/// Where the bytes come from: a path as given, or a URL downloaded into the
+/// state dir. The bool says whether the file is ours to delete afterwards.
+async fn media_source(app: &App, body: &MediaBody) -> Result<(PathBuf, bool), (StatusCode, String)> {
+    match (&body.url, &body.path) {
+        (Some(url), _) if !url.trim().is_empty() => {
+            let dir = app.store.root().join("incoming");
+            let got = fetch::download(url, &dir, fetch::MAX_BYTES)
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("download failed: {e:#}")))?;
+            Ok((got.path, !body.keep))
+        }
+        (None, Some(path)) if !path.trim().is_empty() => Ok((PathBuf::from(path), false)),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "give either \"path\" or \"url\"".into(),
+        )),
+    }
 }
 
 pub async fn send_image(
@@ -1083,10 +1168,18 @@ pub async fn send_image(
     Json(body): Json<MediaBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let to = resolve(&app, &body.to)?;
-    let outcome = media::send_image(&app.client, &to, PathBuf::from(&body.path).as_path())
+    let (path, temporary) = media_source(&app, &body).await?;
+    let outcome = media::send_image(&app.client, &to, path.as_path())
         .await
-        .map_err(err)?;
-    Ok(Json(json!({ "to": to, "result": outcome })))
+        .map_err(err);
+    if temporary {
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(Json(json!({
+        "to": to,
+        "result": outcome?,
+        "source": path.display().to_string(),
+    })))
 }
 
 pub async fn send_video(
@@ -1095,15 +1188,18 @@ pub async fn send_video(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let to = resolve(&app, &body.to)?;
     let seconds = body.seconds.unwrap_or(3);
-    let outcome = media::send_video(
-        &app.client,
-        &to,
-        PathBuf::from(&body.path).as_path(),
-        seconds,
-    )
-    .await
-    .map_err(err)?;
-    Ok(Json(json!({ "to": to, "result": outcome })))
+    let (path, temporary) = media_source(&app, &body).await?;
+    let outcome = media::send_video(&app.client, &to, path.as_path(), seconds)
+        .await
+        .map_err(err);
+    if temporary {
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(Json(json!({
+        "to": to,
+        "result": outcome?,
+        "source": path.display().to_string(),
+    })))
 }
 
 pub async fn send_voice(
@@ -1112,15 +1208,18 @@ pub async fn send_voice(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let to = resolve(&app, &body.to)?;
     let duration = body.duration_ms.unwrap_or(3000);
-    let outcome = media::send_voice(
-        &app.client,
-        &to,
-        PathBuf::from(&body.path).as_path(),
-        duration,
-    )
-    .await
-    .map_err(err)?;
-    Ok(Json(json!({ "to": to, "result": outcome })))
+    let (path, temporary) = media_source(&app, &body).await?;
+    let outcome = media::send_voice(&app.client, &to, path.as_path(), duration)
+        .await
+        .map_err(err);
+    if temporary {
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(Json(json!({
+        "to": to,
+        "result": outcome?,
+        "source": path.display().to_string(),
+    })))
 }
 
 /// Turn a user-supplied name into an identity.
@@ -1409,6 +1508,7 @@ pub async fn main() -> Result<()> {
         login_phase: login_phase.clone(),
         last_sync: last_sync.clone(),
         sync_failures: sync_failures.clone(),
+        events: tokio::sync::broadcast::channel(512).0,
     };
 
     // Watch the state dir as well, so a session another copy of this binary
@@ -1428,6 +1528,7 @@ pub async fn main() -> Result<()> {
         let state = state.clone();
         let app_qr = qr_png.clone();
         let app_link = login_link.clone();
+        let events_tx = app.events.clone();
         tokio::spawn(async move {
             if let Err(e) = run_session(
                 client,
@@ -1440,6 +1541,7 @@ pub async fn main() -> Result<()> {
                 verify_cfg,
                 last_sync,
                 sync_failures,
+                events_tx,
             )
             .await
             {
@@ -1478,6 +1580,7 @@ pub fn router(app: App) -> Router {
         .route("/api/send/voice", post(send_voice))
         .route("/api/probe/image", post(probe_image))
         .route("/api/logout", post(logout))
+        .route("/api/events", get(events))
         .with_state(app)
 }
 
@@ -1863,6 +1966,7 @@ pub async fn run_session(
     verify_cfg: (bool, String, Option<String>, bool),
     last_sync: Arc<std::sync::atomic::AtomicU64>,
     sync_failures: Arc<std::sync::atomic::AtomicU32>,
+    events: tokio::sync::broadcast::Sender<Value>,
 ) -> Result<()> {
     loop {
         if let Err(e) = ensure_login(&client, &store, &app_qr, &link_holder, &phase).await {
@@ -1906,6 +2010,7 @@ pub async fn run_session(
             shutdown.clone(),
             last_sync.clone(),
             sync_failures.clone(),
+            events.clone(),
         )
         .await;
 
@@ -1970,6 +2075,7 @@ async fn sync_loop(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     last_sync: Arc<std::sync::atomic::AtomicU64>,
     sync_failures: Arc<std::sync::atomic::AtomicU32>,
+    events: tokio::sync::broadcast::Sender<Value>,
 ) {
     const FAST: u64 = 8;
     /// How long the fast cadence wins after a message arrives.
@@ -2016,7 +2122,7 @@ async fn sync_loop(
             Ok((messages, cursor)) => {
                 let count = messages.len();
                 let mut guard = state.lock().unwrap();
-                guard.ingest(&messages);
+                let fresh = guard.ingest(&messages);
                 guard.cursor = cursor.clone();
                 guard.persist_cursor(&store);
                 // The body only when it changed, plus a periodic full write so a
@@ -2026,6 +2132,17 @@ async fn sync_loop(
                 }
                 drop(guard);
                 syncs += 1;
+                for stored in fresh {
+                    let _ = events.send(json!({
+                        "type": "message",
+                        "peer": stored.peer,
+                        "from": stored.from,
+                        "outgoing": stored.outgoing,
+                        "message_type": stored.message_type,
+                        "text": stored.text,
+                        "at": stored.at,
+                    }));
+                }
                 if first || count > 0 {
                     println!("sync: {} new messages", count);
                 }
