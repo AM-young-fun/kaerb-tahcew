@@ -30,6 +30,16 @@ $proc = Start-Process -FilePath (Join-Path $root "target\release\wxapid.exe") -P
     -RedirectStandardOutput (Join-Path $dir "out.log") -RedirectStandardError (Join-Path $dir "err.log")
 Start-Sleep -Seconds 4
 
+function StatusOfBody($method, $url, $headers, $body) {
+    try {
+        $r = Invoke-WebRequest -Method $method $url -Headers $headers -ContentType "application/json" `
+            -Body $body -TimeoutSec 15 -UseBasicParsing
+        return [int]$r.StatusCode
+    } catch {
+        return [int]$_.Exception.Response.StatusCode.value__
+    }
+}
+
 function StatusOf($method, $url, $headers) {
     try {
         $r = Invoke-WebRequest -Method $method $url -Headers $headers -TimeoutSec 15 -UseBasicParsing
@@ -54,6 +64,19 @@ try {
     $results["a session returns a login link"] = [bool]($created.login_link -like "https://*")
     $results["its status is pending"] = (Invoke-RestMethod "$base/v1/sessions/$sid" -Headers $key -TimeoutSec 15).status -eq "pending"
     $results["qr.png is public and is a png"] = (StatusOf "Get" "$base/v1/sessions/$sid/qr.png" @{}) -eq 200
+
+    # An unbound session is what a caller pokes before anyone scans. The reads
+    # answer 200 with what the session has (nothing yet) - pinned here so it cannot
+    # quietly become a 500 - and a send has to say what is wrong rather than panic.
+    foreach ($name in @("chats", "contacts")) {
+        $code = StatusOf "Get" "$base/v1/sessions/$sid/$name" $key
+        $results["unbound $name is a plain 200"] = ($code -eq 200)
+        Write-Host ("      unbound " + $name + " -> " + $code)
+    }
+    $sendCode = StatusOfBody "Post" "$base/v1/sessions/$sid/send/text" $key '{"to":"wxid_nobody","text":"smoke"}'
+    $results["an unbound send answers 4xx or 503, not 500"] = ($sendCode -ge 400 -and $sendCode -lt 600 -and $sendCode -ne 500)
+    Write-Host ("      unbound send/text -> " + $sendCode)
+
     $results["DELETE without a key is 401"] = (StatusOf "Delete" "$base/v1/sessions/$sid" @{}) -eq 401
     $results["DELETE with the key is 204"] = (StatusOf "Delete" "$base/v1/sessions/$sid" $key) -eq 204
     $results["a deleted session is 404"] = (StatusOf "Get" "$base/v1/sessions/$sid" $key) -eq 404
