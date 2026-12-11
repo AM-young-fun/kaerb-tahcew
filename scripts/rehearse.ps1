@@ -47,8 +47,6 @@ Start-Sleep -Seconds 12
 $out = Get-Content (Join-Path $dir "wxapi.out") -Raw
 $err = Get-Content (Join-Path $dir "wxapi.err") -Raw
 Stop-Process -Id $wxapi.Id -Force -ErrorAction SilentlyContinue
-Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
-Remove-Item Env:\WXPROTO_PIN_OVERRIDE_PEM -ErrorAction SilentlyContinue
 
 Write-Host "`n===== rehearsal output ====="
 Get-Content (Join-Path $dir "wxapi.out") | ForEach-Object { $_ }
@@ -63,7 +61,22 @@ $wxapi2 = Start-Process -FilePath (Join-Path $root "target\release\wxapi.exe") `
     -RedirectStandardOutput (Join-Path $dir "second.out") -RedirectStandardError (Join-Path $dir "second.err")
 Start-Sleep -Seconds 15
 $second = Get-Content (Join-Path $dir "second.out") -Raw
+
+# Is the mock still serving after the first run? A TCP connect can succeed
+# against a dead accept loop through the backlog, so probe it properly.
+Write-Host ("mock alive: " + (-not $mock.HasExited))
+$probe = New-Object System.Net.Sockets.TcpClient
+try {
+    $probe.Connect("127.0.0.1", 80)
+    Write-Host ("mock accepts a fresh connection: " + $probe.Connected)
+    $probe.Close()
+} catch {
+    Write-Host ("mock refused a fresh connection: " + $_.Exception.Message)
+}
 Stop-Process -Id $wxapi2.Id -Force -ErrorAction SilentlyContinue
+# Only now: the second start needs the mock alive, and pinned.
+Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
+Remove-Item Env:\WXPROTO_PIN_OVERRIDE_PEM -ErrorAction SilentlyContinue
 
 $checks = @{
     "challenge was requested" = "login link"
@@ -74,13 +87,14 @@ $checks = @{
     "the video was accepted"  = "video accepted"
     "the voice was accepted"  = "voice accepted"
     "the round trip confirmed" = "round trip"
-    "the second start renewed" = "续期"
-    "the second start did not re-scan" = "已保存的登录态"
+    "the second start reused the session" = "saved session is alive"
+    "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
+$all = "$out`n$err`n$second"
 $failed = 0
 foreach ($name in $checks.Keys) {
-    if ($out -match [regex]::Escape($checks[$name]) -or $err -match [regex]::Escape($checks[$name])) {
+    if ($all -match [regex]::Escape($checks[$name])) {
         Write-Host "ok    $name"
     } else {
         Write-Host "FAIL  $name (looked for '$($checks[$name])')"

@@ -14,6 +14,7 @@
 //! Login is the only flow that uses the *prelogin* envelope (mode 12), which
 //! carries its own ECDH exchange and needs no session keys.
 
+use anyhow::Context;
 use crate::business::{
     account_keys, check_envelope, prelogin_packet, profile_for_region_or_default, split,
     AuthenticatedPacket, Prelogin,
@@ -1001,7 +1002,8 @@ fn serve_lan(listener: tokio::net::TcpListener) {
             "no saved auto-auth token to renew with"
         );
         let inner = Ecdh::generate_for(Curve::P224)?;
-        let request = wire::auto_auth(&previous, &inner.public()?, computer_name)?;
+        let request = wire::auto_auth(&previous, &inner.public()?, computer_name)
+            .context("build the secautoauth request")?;
         let (reply, cookie) = self
             .prelogin(
                 763,
@@ -1009,9 +1011,21 @@ fn serve_lan(listener: tokio::net::TcpListener) {
                 &request,
                 &previous.cookie,
             )
-            .await?;
-        let f = p::decode(&reply)?;
-        let code = p::base_code(&f)?;
+            .await
+            .context("secautoauth exchange")?;
+        eprintln!("[renew] reply {} bytes, head {:02x?}", reply.len(), &reply[..reply.len().min(32)]);
+        let f = match p::decode(&reply) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "[renew] undecodable reply: {} bytes, head {:02x?}: {e:#}",
+                    reply.len(),
+                    &reply[..reply.len().min(24)]
+                );
+                return Err(e);
+            }
+        };
+        let code = p::base_code(&f).context("read the secautoauth return code")?;
         ensure!(code == 0, "secautoauth returned {code}");
         let (long_host, short_host) = self.hosts();
         let account = reduce_auth(

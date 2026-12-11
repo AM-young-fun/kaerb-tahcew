@@ -843,7 +843,16 @@ fn auth_reply(manual_auth: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
         // field 4: the auto-auth token, and field 10 the installation identity -
         // a real login carries both, and they are what make a later start renew
         // or push instead of asking for another challenge.
-        p::bytes(4, &p::buffer(b"mock-auto-auth-token-32-bytes....")),
+        p::bytes(
+            4,
+            &p::buffer(
+                &p::message(&[
+                    p::bytes(1, &p::buffer(&[0x11u8; 32])),
+                    p::bytes(2, &p::buffer(b"mock-device")),
+                ])
+                .unwrap(),
+            ),
+        ),
         p::bytes(10, &p::buffer(b"mock-key-info")),
         p::uint(19, 4), // bit 0x4: the session key is CBC-wrapped
     ])?;
