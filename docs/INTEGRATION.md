@@ -69,7 +69,8 @@ docker run -d --name wxapid \
 3. 轮询 `GET /v1/sessions/{id}`：`pending` → `scanned` → `approved` → `bound`。
 4. `bound` 之后即可调用消息接口；`GET /v1/sessions/{id}/events` 是实时流。
 
-二维码有效期约 10 分钟，过期会自动换新的（`login_link` 随之变化，以最新查询为准）。
+二维码本身约 **3 分钟**就失效（真机实测：服务端回 `-2007` 就换一张），
+`login_link` 随之变化，所以要以最近一次查询为准；会话本身有 15 分钟（见下）。
 超过 15 分钟未完成，会话变 `expired`，需要重新创建。
 
 ---
