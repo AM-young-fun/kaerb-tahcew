@@ -407,9 +407,12 @@ fn show_qr(
     link_holder: &Arc<Mutex<Option<String>>>,
 ) {
     if attempt.qr_png.is_empty() {
+        // A resumed challenge carries no bytes: reuse the PNG written when it
+        // was created, so `GET /api/qr` keeps working across a restart.
         let existing = app_qr_dir().join("login-qr.png");
-        if !existing.is_file() {
-            eprintln!("(resumed challenge has no PNG on disk)");
+        match std::fs::read(&existing) {
+            Ok(bytes) if !bytes.is_empty() => *app_qr.lock().unwrap() = Some(bytes),
+            _ => eprintln!("(resumed challenge has no PNG on disk)"),
         }
         let link = attempt.login_link();
         println!("登录链接 / login link: {link}");
