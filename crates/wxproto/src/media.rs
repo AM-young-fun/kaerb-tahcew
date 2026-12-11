@@ -678,37 +678,19 @@ pub async fn send_image(client: &Client, destination: &str, path: &Path) -> Resu
     let file_md5 = summary.file_md5_hex;
 
     let client_id = format!("{}", unix_time()?);
-    let fields = vec![
-        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
-        p::bytes(2, &p::bytes(1, client_id.as_bytes())),
-        p::bytes(3, &p::bytes(1, state.own_username.as_bytes())),
-        p::bytes(4, &p::bytes(1, destination.as_bytes())),
-        p::uint(5, thumb.plaintext_len as u64),
-        p::uint(6, 0),
-        p::uint(7, thumb.plaintext_len as u64),
-        p::bytes(8, &p::buffer(&[])),
-        p::uint(9, 3),
-        p::uint(11, 0),
-        p::int32(12, 2),
-        p::int32(13, 0),
-        p::bytes(15, &[]),
-        p::bytes(16, file_id.as_bytes()),
-        p::bytes(17, hex::encode(aes_key).as_bytes()),
-        p::int32(18, 1),
-        p::int32(19, 0),
-        p::int32(20, plain_len as i32),
-        p::bytes(21, thumb_id.as_bytes()),
-        p::int32(22, thumb.plaintext_len as i32),
-        p::int32(23, th as i32),
-        p::int32(24, tw as i32),
-        p::bytes(25, hex::encode(aes_key).as_bytes()),
-        p::bytes(27, file_md5.as_bytes()),
-        p::uint(28, 0),
-        p::uint(30, 0),
-        p::uint(36, 0),
-        p::uint(41, 0),
-    ];
-    let body = p::message(&fields)?;
+    let body = image_request(
+        &state,
+        destination,
+        &client_id,
+        &file_id,
+        &thumb_id,
+        aes_key,
+        plain_len,
+        &file_md5,
+        thumb.plaintext_len,
+        tw,
+        th,
+    )?;
     let reply = client
         .rpc(110, "/cgi-bin/micromsg-bin/uploadmsgimg", &body)
         .await?;
@@ -778,34 +760,22 @@ pub async fn send_video(
     let thumb_id = upload_object(&request, &thumb, 3, None, None).await?;
 
     let client_id = format!("{}", unix_time()?);
-    let body = p::message(&[
-        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
-        p::bytes(2, client_id.as_bytes()),
-        p::bytes(3, state.own_username.as_bytes()),
-        p::bytes(4, destination.as_bytes()),
-        p::uint(5, thumb.plaintext_len as u64),
-        p::uint(6, 0),
-        p::bytes(7, &p::buffer(&[])),
-        p::uint(8, plain.len() as u64),
-        p::uint(9, 0),
-        p::bytes(10, &p::buffer(&[])),
-        p::uint(11, u64::from(seconds)),
-        p::uint(12, 1),
-        p::uint(13, 0),
-        p::uint(14, 0),
-        p::bytes(15, &[]),
-        p::bytes(16, video_id.as_bytes()),
-        p::bytes(17, hex::encode(aes_key).as_bytes()),
-        p::int32(18, 1),
-        p::bytes(19, thumb_id.as_bytes()),
-        p::int32(20, thumb.plaintext_len as i32),
-        p::int32(21, th as i32),
-        p::int32(22, tw as i32),
-        p::bytes(23, hex::encode(aes_key).as_bytes()),
-        p::bytes(26, hex::encode(md5(&plain)).as_bytes()),
-        p::bytes(37, &[]),
-        p::uint(38, 0),
-    ])?;
+    let body = video_request(
+        VideoRequest {
+            state: &state,
+            destination,
+            client_id: &client_id,
+            video_id: &video_id,
+            thumb_id: &thumb_id,
+            aes_key,
+            video_plain_len: plain.len(),
+            video_md5: &hex::encode(md5(&plain)),
+            thumb_plain_len: thumb.plaintext_len,
+            thumb_width: tw,
+            thumb_height: th,
+            seconds,
+        },
+    )?;
     let reply = client
         .rpc(149, "/cgi-bin/micromsg-bin/uploadvideo", &body)
         .await?;
@@ -821,6 +791,119 @@ pub async fn send_video(
         uploaded_bytes: plain.len(),
         file_id: video_id,
     })
+}
+
+/// Fields of an `uploadmsgimg` request, grouped so the builder keeps a readable
+/// signature.
+struct VideoRequest<'a> {
+    state: &'a crate::client::AccountState,
+    destination: &'a str,
+    client_id: &'a str,
+    video_id: &'a str,
+    thumb_id: &'a str,
+    aes_key: [u8; 16],
+    video_plain_len: usize,
+    /// Lowercase hex md5 of the video plaintext.
+    video_md5: &'a str,
+    thumb_plain_len: usize,
+    thumb_width: u32,
+    thumb_height: u32,
+    seconds: u32,
+}
+
+/// `uploadmsgimg`, in the documented literal write order. Note that fields 23
+/// and 24 are **height then width**, and 5/7 are the thumbnail length twice.
+#[allow(clippy::too_many_arguments)]
+fn image_request(
+    state: &crate::client::AccountState,
+    destination: &str,
+    client_id: &str,
+    file_id: &str,
+    thumb_id: &str,
+    aes_key: [u8; 16],
+    plain_len: usize,
+    file_md5: &str,
+    thumb_plain_len: usize,
+    thumb_width: u32,
+    thumb_height: u32,
+) -> Result<Vec<u8>> {
+    p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, &p::bytes(1, client_id.as_bytes())),
+        p::bytes(3, &p::bytes(1, state.own_username.as_bytes())),
+        p::bytes(4, &p::bytes(1, destination.as_bytes())),
+        p::uint(5, thumb_plain_len as u64),
+        p::uint(6, 0),
+        p::uint(7, thumb_plain_len as u64),
+        p::bytes(8, &p::buffer(&[])),
+        p::uint(9, 3),
+        p::uint(11, 0),
+        p::int32(12, 2),
+        p::int32(13, 0),
+        p::bytes(15, &[]),
+        p::bytes(16, file_id.as_bytes()),
+        p::bytes(17, hex::encode(aes_key).as_bytes()),
+        p::int32(18, 1),
+        p::int32(19, 0),
+        p::int32(20, plain_len as i32),
+        p::bytes(21, thumb_id.as_bytes()),
+        p::int32(22, thumb_plain_len as i32),
+        p::int32(23, thumb_height as i32),
+        p::int32(24, thumb_width as i32),
+        p::bytes(25, hex::encode(aes_key).as_bytes()),
+        p::bytes(27, file_md5.as_bytes()),
+        p::uint(28, 0),
+        p::uint(30, 0),
+        p::uint(36, 0),
+        p::uint(41, 0),
+    ])
+}
+
+/// `uploadvideo`, in the documented literal write order. Field 2 is the client
+/// id **unwrapped** here, unlike the image request.
+fn video_request(request: VideoRequest<'_>) -> Result<Vec<u8>> {
+    let VideoRequest {
+        state,
+        destination,
+        client_id,
+        video_id,
+        thumb_id,
+        aes_key,
+        video_plain_len,
+        video_md5,
+        thumb_plain_len,
+        thumb_width,
+        thumb_height,
+        seconds,
+    } = request;
+    p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        p::bytes(2, client_id.as_bytes()),
+        p::bytes(3, state.own_username.as_bytes()),
+        p::bytes(4, destination.as_bytes()),
+        p::uint(5, thumb_plain_len as u64),
+        p::uint(6, 0),
+        p::bytes(7, &p::buffer(&[])),
+        p::uint(8, video_plain_len as u64),
+        p::uint(9, 0),
+        p::bytes(10, &p::buffer(&[])),
+        p::uint(11, u64::from(seconds)),
+        p::uint(12, 1),
+        p::uint(13, 0),
+        p::uint(14, 0),
+        p::bytes(15, &[]),
+        p::bytes(16, video_id.as_bytes()),
+        p::bytes(17, hex::encode(aes_key).as_bytes()),
+        p::int32(18, 1),
+        p::bytes(19, thumb_id.as_bytes()),
+        p::int32(20, thumb_plain_len as i32),
+        p::int32(21, thumb_height as i32),
+        p::int32(22, thumb_width as i32),
+        p::bytes(23, hex::encode(aes_key).as_bytes()),
+        p::bytes(26, video_md5.as_bytes()),
+        p::bytes(37, &[]),
+        p::uint(38, 0),
+    ])
 }
 
 /// One `uploadvoice` range request, in the documented field order.
@@ -1008,6 +1091,72 @@ mod tests {
     /// The documented image key set must actually be produced, and the inline
     /// groups must appear only on the first chunk. This runs without a network
     /// round trip, which is the point of splitting `upload_fields` out.
+    #[test]
+    fn image_and_video_requests_follow_the_documented_order() {
+        let state = crate::client::test_state();
+        let key = [0xABu8; 16];
+        let numbers = |body: &[u8]| {
+            p::decode(body)
+                .unwrap()
+                .iter()
+                .map(|f| f.number)
+                .collect::<Vec<u32>>()
+        };
+
+        let image = image_request(
+            &state, "peer", "cid", "std-id", "thumb-id", key, 1234, "deadbeef", 99, 40, 30,
+        )
+        .unwrap();
+        assert_eq!(
+            numbers(&image),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 28, 30, 36, 41]
+        );
+        let f = p::decode(&image).unwrap();
+        // 5 and 7 are both the thumbnail length
+        assert_eq!(p::scalar(&f, 5).unwrap(), 99);
+        assert_eq!(p::scalar(&f, 7).unwrap(), 99);
+        // 23 and 24 are height then width
+        assert_eq!(p::scalar(&f, 23).unwrap(), 30, "height first");
+        assert_eq!(p::scalar(&f, 24).unwrap(), 40, "then width");
+        assert_eq!(p::scalar(&f, 9).unwrap(), 3);
+        assert_eq!(p::scalar(&f, 11).unwrap(), 0, "no original offered");
+        assert_eq!(p::data(&f, 15).unwrap(), b"", "so no original id");
+        assert_eq!(p::scalar(&f, 20).unwrap(), 1234, "standard plaintext length");
+        assert_eq!(p::data(&f, 27).unwrap(), b"deadbeef");
+        // field 2 is an sk, i.e. a message, unlike the video request
+        let sk = p::decode(p::data(&f, 2).unwrap()).unwrap();
+        assert_eq!(p::data(&sk, 1).unwrap(), b"cid");
+
+        let video = video_request(VideoRequest {
+            state: &state,
+            destination: "peer",
+            client_id: "cid",
+            video_id: "video-id",
+            thumb_id: "thumb-id",
+            aes_key: key,
+            video_plain_len: 4321,
+            video_md5: "feedface",
+            thumb_plain_len: 99,
+            thumb_width: 40,
+            thumb_height: 30,
+            seconds: 7,
+        })
+        .unwrap();
+        assert_eq!(
+            numbers(&video),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 26, 37, 38]
+        );
+        let f = p::decode(&video).unwrap();
+        // field 2 is the bare client id here, with no sk wrapper
+        assert_eq!(p::data(&f, 2).unwrap(), b"cid");
+        assert_eq!(p::scalar(&f, 8).unwrap(), 4321);
+        assert_eq!(p::scalar(&f, 11).unwrap(), 7, "play seconds");
+        assert_eq!(p::scalar(&f, 21).unwrap(), 30, "height first");
+        assert_eq!(p::scalar(&f, 22).unwrap(), 40, "then width");
+        assert_eq!(p::data(&f, 26).unwrap(), b"feedface");
+        assert_eq!(p::data(&f, 16).unwrap(), b"video-id");
+    }
+
     #[test]
     fn voice_range_carries_the_id_only_on_later_ranges() {
         let state = crate::client::test_state();
