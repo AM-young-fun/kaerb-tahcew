@@ -32,6 +32,8 @@ const PORT: u16 = 80;
 const CDN_PORT: u16 = 443;
 const OWN_USERNAME: &str = "wxid_mock_self";
 const PEER: &str = "wxid_mock_peer";
+const FRIEND: &str = "wxid_mock_friend";
+const ROOM: &str = "12345678@chatroom";
 const UIN: u32 = 0x1234_5678;
 const SESSION_KEY_LEN: usize = 16;
 
@@ -496,6 +498,10 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
             let reply_plain = match cgi {
                 138 => sync_reply(mock)?,
                 522 => send_reply(&body, mock)?,
+                851 => init_contact_reply()?,
+                182 => contact_reply(&body)?,
+                8674 => contact_sync_reply()?,
+                551 => room_reply(&body)?,
                 379 => cdn_reply(mock)?,
                 110 => media_ack(&body, 10)?,
                 149 => media_ack(&body, 6)?,
@@ -810,6 +816,104 @@ fn voice_ack(request: &[u8]) -> Result<Vec<u8>> {
     p::message(&fields)
 }
 
+
+/// A `ModContact` blob: identity, nickname, remark, flags and type.
+fn mod_contact(username: &str, nickname: &str, remark: &str) -> Result<Vec<u8>> {
+    p::message(&[
+        p::bytes(1, &p::bytes(1, username.as_bytes())),
+        p::bytes(2, &p::bytes(1, nickname.as_bytes())),
+        p::uint(8, 1),  // verify flag: a saved ordinary contact
+        p::bytes(10, &p::bytes(1, remark.as_bytes())),
+        p::uint(13, 3), // contact type
+        p::bytes(30, b"mock-alias"),
+        p::bytes(39, b"http://example.test/large.jpg"),
+        p::bytes(40, b"http://example.test/small.jpg"),
+    ])
+}
+
+/// `initcontact`: one identity, and the server says that is all.
+fn init_contact_reply() -> Result<Vec<u8>> {
+    p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::uint(2, 7),
+        p::uint(3, 0),
+        p::uint(4, 0),
+        p::bytes(5, FRIEND.as_bytes()),
+    ])
+}
+
+/// `contactsync`: one page carrying one `ModContact`, then a zero continue flag.
+fn contact_sync_reply() -> Result<Vec<u8>> {
+    // field 3 is a SyncKeyBuffer: repeated {1: {1: key, 2: value}}, unlike the
+    // message SyncKey which is {1: count, 2: entry}
+    let cursor = p::message(&[p::bytes(
+        1,
+        &p::message(&[p::uint(1, 11), p::uint(2, 9)])?,
+    )])?;
+    p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::uint(2, 0),
+        p::bytes(3, &cursor),
+        p::bytes(
+            4,
+            &p::message(&[
+                p::int32(1, 2), // ModContact
+                p::bytes(2, &mod_contact(FRIEND, "Mock Friend", "备注")?),
+            ])?,
+        ),
+    ])
+}
+
+/// `getcontact`: the requested identities come back as `ModContact` slots.
+fn contact_reply(request: &[u8]) -> Result<Vec<u8>> {
+    let f = p::decode(request)?;
+    let count = p::scalar(&f, 2)?;
+    let mut fields = vec![
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::uint(2, count),
+    ];
+    for field in f.iter().filter(|f| f.number == 3) {
+        let p::Value::Bytes(raw) = &field.value else {
+            continue;
+        };
+        let requested = p::decode(raw)?;
+        let username = String::from_utf8(p::data(&requested, 1)?.to_vec())?;
+        let nickname = if username == FRIEND {
+            "Mock Friend"
+        } else {
+            "Mock Other"
+        };
+        fields.push(p::bytes(3, &mod_contact(&username, nickname, "")?));
+        fields.push(p::uint(4, 0));
+    }
+    p::message(&fields)
+}
+
+/// `getchatroommemberdetail`: one group with two members.
+fn room_reply(request: &[u8]) -> Result<Vec<u8>> {
+    let f = p::decode(request)?;
+    let room = String::from_utf8(p::data(&f, 2)?.to_vec())?;
+    let member = |name: &str, display: &str| -> Result<Vec<u8>> {
+        p::message(&[
+            p::bytes(1, name.as_bytes()),
+            p::bytes(2, b"nick"),
+            p::bytes(3, display.as_bytes()),
+            p::uint(6, 1),
+        ])
+    };
+    let members = p::message(&[
+        p::uint(1, 2),
+        p::bytes(2, &member(FRIEND, "群内显示名")?),
+        p::bytes(2, &member(OWN_USERNAME, "自己")?),
+    ])?;
+    p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)])?),
+        p::bytes(2, room.as_bytes()),
+        p::uint(3, 5),
+        p::bytes(4, &members),
+    ])
+}
+
 /// `getcdndns`: one chat group whose only endpoint is this machine.
 fn cdn_reply(mock: &Arc<Mock>) -> Result<Vec<u8>> {
     let auth_key = mock.state.lock().unwrap().cdn_auth_key.clone();
@@ -935,7 +1039,30 @@ async fn offline_session_against_the_mock() -> Result<()> {
         vec!["hi from the client".to_string()]
     );
 
-    // 6. the media path: CDN credentials, a probe that sends nothing, then the
+    // 6. contacts, both through the stream and through a direct lookup
+    let contacts = client.sync_contacts(4).await?;
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].username, FRIEND);
+    assert_eq!(contacts[0].nickname.as_deref(), Some("Mock Friend"));
+    assert_eq!(contacts[0].remark.as_deref(), Some("备注"));
+    assert_eq!(contacts[0].alias.as_deref(), Some("mock-alias"));
+    assert!(contacts[0].large_avatar_url.is_some());
+    assert!(!contacts[0].is_group);
+
+    let looked_up = client.lookup_contacts(&[FRIEND.to_string()]).await?;
+    assert_eq!(looked_up.len(), 1);
+    assert_eq!(looked_up[0].username, FRIEND);
+
+    let identities = client.contact_identities(4).await?;
+    assert_eq!(identities, vec![FRIEND.to_string()]);
+
+    // 7. a group roster, which is where a group display name comes from
+    let roster = client.room_members(ROOM, 0).await?;
+    assert_eq!(roster.room_id, ROOM);
+    assert_eq!(roster.members.len(), 2);
+    assert_eq!(roster.display_names[0].as_deref(), Some("群内显示名"));
+
+    // 8. the media path: CDN credentials, a probe that sends nothing, then the
     //    three media submits.
     let image_path = std::env::temp_dir().join("wxproto-mock-selftest.png");
     image::DynamicImage::new_rgb8(320, 240).save_with_format(&image_path, image::ImageFormat::Png)?;
