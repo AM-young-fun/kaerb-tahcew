@@ -108,6 +108,7 @@ literal field order or rule:
 | duplicate messages | nothing is auto-resent after a submit: a prelogin call retries once, an authenticated one does not, because a resent media range could put a second copy in front of the contact. `--verify` stops at one text (plus one image, video and voice unless `--text-only`), all to one contact |
 | a wrong recipient | `--verify` resolves the contact from the address book and sends nothing if it is not found |
 | media before the risky half | `POST /api/probe/image` uploads to the CDN without sending |
+| the official client's data | **read only**. Every write lands in the state dir (account, device, challenge, cursor, `incoming/`) or in `.wxapi/`; nothing under WeChat Files is created, moved or removed. The only things read from there are the smallest cached `.mp4` for the video test and, during the analysis, the client's own config |
 
 ## How to run
 
