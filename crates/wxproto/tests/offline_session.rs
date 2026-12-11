@@ -55,8 +55,8 @@ async fn offline_session_against_the_mock() -> Result<()> {
     let account = client.complete_login(&mut attempt).await?;
     assert_eq!(
         mock.state.lock().unwrap().auth_calls,
-        2,
-        "the redirect should have caused exactly one retry"
+        3,
+        "one attempt, one redirect retry, one retry after the transient refusal"
     );
     assert_eq!(client.hosts().0, "127.0.0.1");
     assert_eq!(account.uin, UIN);

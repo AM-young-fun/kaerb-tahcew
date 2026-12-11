@@ -551,10 +551,15 @@ fn answer(path: &str, request: &[u8], mock: &Arc<Mock>) -> Result<Vec<u8>> {
                         state.auth_calls += 1;
                         state.auth_calls
                     };
-                    if call == 1 {
-                        redirect_reply()?
-                    } else {
-                        auth_reply(&plain, mock)?
+                    match call {
+                        1 => redirect_reply()?,
+                        // The second call is a transient refusal, so the
+                        // client's own retry has to be what saves the login.
+                        2 => p::message(&[
+                            p::bytes(1, &p::message(&[p::int32(1, -5)])?),
+                            p::uint(2, 0),
+                        ])?,
+                        _ => auth_reply(&plain, mock)?,
                     }
                 }
             };
