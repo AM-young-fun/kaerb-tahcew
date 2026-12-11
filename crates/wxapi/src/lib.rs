@@ -1774,9 +1774,19 @@ fn short_path(path: &std::path::Path) -> String {
 
 fn find_sample_video() -> Option<std::path::PathBuf> {
     let mut best: Option<(u64, std::path::PathBuf)> = None;
+    // Best effort on purpose: the 4.x client moved its data to `xwechat_files`, this
+    // machine still has the older `WeChat Files`, and on Linux none of the Windows
+    // variables exist - so both names are tried under both home variables, and the
+    // smallest file found anywhere wins.
     let mut roots = Vec::new();
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        roots.push(std::path::PathBuf::from(home).join("Documents").join("WeChat Files"));
+    for var in ["USERPROFILE", "HOME"] {
+        if let Ok(home) = std::env::var(var) {
+            let home = std::path::PathBuf::from(home);
+            roots.push(home.join("Documents").join("WeChat Files"));
+            roots.push(home.join("Documents").join("xwechat_files"));
+            roots.push(home.join(".xwechat_files"));
+            roots.push(home.join(".config").join("xwechat"));
+        }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
         roots.push(std::path::PathBuf::from(appdata).join("Tencent").join("xwechat"));
