@@ -823,10 +823,15 @@ pub async fn room(
         .zip(roster.display_names.iter())
         .map(|(username, display)| json!({"username": username, "display": display}))
         .collect();
+    let member_count = members.len();
     Ok(Json(json!({
         "peer": peer,
         "version": roster.version,
         "members": members,
+        "member_count": member_count,
+        "owner": roster.owner,
+        "admins": roster.admins,
+        "replace_admins": roster.replace_admins,
     })))
 }
 
