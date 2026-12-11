@@ -853,6 +853,121 @@ pub fn decode_init_contacts(input: &[u8]) -> Result<InitContactPage> {
 }
 
 // ---------------------------------------------------------------------------
+// contact stream (contactsync, CGI 8674)
+// ---------------------------------------------------------------------------
+
+/// Command ids inside the contact stream.
+pub const CONTACT_SYNC_MOD: i32 = 2;
+pub const CONTACT_SYNC_DEL: i32 = 4;
+
+/// Scene values: the first page of a login asks for `Login`, continuations use
+/// `Continuation`.
+pub const CONTACT_SCENE_LOGIN: u32 = 7;
+pub const CONTACT_SCENE_CONTINUATION: u32 = 4;
+
+/// A `SyncKeyBuffer`: repeated `{1: key u32, 2: value u64}`.
+pub fn sync_key_buffer(pairs: &[(u32, u64)]) -> Result<Vec<u8>> {
+    ensure!(pairs.len() <= 256, "too many sync keys");
+    let mut fields = Vec::new();
+    for (key, value) in pairs {
+        fields.push(p::bytes(
+            1,
+            &p::message(&[p::uint(1, u64::from(*key)), p::uint(2, *value)])?,
+        ));
+    }
+    p::message(&fields)
+}
+
+pub fn decode_sync_key_buffer(input: &[u8]) -> Result<Vec<(u32, u64)>> {
+    ensure!(input.len() <= 65536, "sync key buffer too large");
+    let f = p::decode(input)?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for field in f.iter().filter(|f| f.number == 1) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail!("invalid sync key entry");
+        };
+        let item = p::decode(raw)?;
+        let key = u32::try_from(p::scalar(&item, 1)?)?;
+        let value = p::scalar(&item, 2)?;
+        ensure!(seen.insert(key), "duplicate sync key");
+        out.push((key, value));
+    }
+    ensure!(out.len() <= 256, "too many sync keys");
+    Ok(out)
+}
+
+/// The part of a `contactsync` request after the `BaseRequest`.
+///
+/// Split out so the known-answer vectors - which are quoted as the tail - can be
+/// compared directly. `notify` is 0 on the first page and the first page's
+/// continue flag value on continuations.
+pub fn contact_sync_tail(
+    scene: u32,
+    notify: u64,
+    cursor: &[u8],
+    message_cursor: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(cursor.len() <= 65536, "contactsync cursor too large");
+    p::message(&[
+        p::uint(2, u64::from(scene)),
+        p::uint(3, notify),
+        p::bytes(4, cursor),
+        p::bytes(5, message_cursor),
+    ])
+}
+
+pub fn contact_sync_request(
+    state: &AccountState,
+    scene: u32,
+    notify: u64,
+    cursor: &[u8],
+    message_cursor: &[u8],
+) -> Result<Vec<u8>> {
+    p::message(&[
+        p::bytes(1, &base_request(&state.device, state.uin, 0)?),
+        contact_sync_tail(scene, notify, cursor, message_cursor)?,
+    ])
+}
+
+pub struct ContactSyncBatch {
+    /// Non-zero means the server has more; the first value becomes `notify`.
+    pub continue_flags: Vec<u64>,
+    pub cursor: Vec<u8>,
+    /// `(command id, payload)`. Field 2 is **raw bytes**, not an SKBuffer.
+    pub entries: Vec<(i32, Vec<u8>)>,
+}
+
+pub fn decode_contact_sync(input: &[u8]) -> Result<ContactSyncBatch> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "contactsync returned {code}");
+    let mut continue_flags = Vec::new();
+    for field in f.iter().filter(|f| f.number == 2) {
+        match &field.value {
+            p::Value::Varint(v) => continue_flags.push(*v),
+            _ => bail!("invalid contactsync continue flag"),
+        }
+    }
+    ensure!(continue_flags.len() <= 64, "too many continue flags");
+    let cursor = p::optional_data(&f, 3)?.unwrap_or_default().to_vec();
+    decode_sync_key_buffer(&cursor)?;
+    let mut entries = Vec::new();
+    for field in f.iter().filter(|f| f.number == 4) {
+        let p::Value::Bytes(raw) = &field.value else {
+            bail!("invalid contactsync entry");
+        };
+        let item = p::decode(raw)?;
+        entries.push((p::scalar(&item, 1)? as u32 as i32, p::data(&item, 2)?.to_vec()));
+    }
+    Ok(ContactSyncBatch {
+        continue_flags,
+        cursor,
+        entries,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // group roster
 // ---------------------------------------------------------------------------
 
@@ -1035,6 +1150,61 @@ mod tests {
         assert_eq!(p::scalar(&item, 3).unwrap(), 1);
         assert_eq!(p::data(&p::decode(p::data(&item, 1).unwrap()).unwrap(), 1).unwrap(), b"u");
         assert!(text_send_request("u", "hi", 0, 7).is_err());
+    }
+
+    /// The three documented tails, for cursor `{1:{1:11, 2:7}}` and message
+    /// cursor `b"k"` - quoted so the encoder is byte-exact.
+    #[test]
+    fn contact_sync_tail_known_answers() {
+        // The documented cursor is `{1: {1: 11, 2: 7}}`.
+        let cursor = {
+            let inner = p::message(&[p::uint(1, 11), p::uint(2, 7)]).unwrap();
+            p::message(&[p::bytes(1, &inner)]).unwrap()
+        };
+        let cases = [
+            (CONTACT_SCENE_LOGIN, 0u64, "1007180022060a04080b10072a016b"),
+            (
+                CONTACT_SCENE_CONTINUATION,
+                0x4000004,
+                "1004188480802022060a04080b10072a016b",
+            ),
+        ];
+        for (scene, notify, expected) in cases {
+            let tail = contact_sync_tail(scene, notify, &cursor, b"k").unwrap();
+            assert_eq!(hex::encode(&tail), expected, "scene {scene}");
+        }
+        // the first case must round-trip through the decoder as well
+        let tail = contact_sync_tail(CONTACT_SCENE_LOGIN, 0, &cursor, b"k").unwrap();
+        let f = p::decode(&tail).unwrap();
+        assert_eq!(p::scalar(&f, 2).unwrap(), 7);
+        assert_eq!(p::scalar(&f, 3).unwrap(), 0);
+        assert_eq!(decode_sync_key_buffer(p::data(&f, 4).unwrap()).unwrap(), vec![(11, 7)]);
+        assert_eq!(p::data(&f, 5).unwrap(), b"k");
+    }
+
+    #[test]
+    fn contact_sync_reply_decoding() {
+        let entry = p::message(&[
+            p::int32(1, CONTACT_SYNC_MOD),
+            p::bytes(2, b"raw-modcontact"),
+        ])
+        .unwrap();
+        let cursor = sync_key_buffer(&[(9, 1)]).unwrap();
+        let reply = p::message(&[
+            p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+            p::uint(2, 0x4000004),
+            p::uint(2, 0),
+            p::bytes(3, &cursor),
+            p::bytes(4, &entry),
+        ])
+        .unwrap();
+        let batch = decode_contact_sync(&reply).unwrap();
+        assert_eq!(batch.continue_flags, vec![0x4000004, 0]);
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].0, CONTACT_SYNC_MOD);
+        // field 2 here is raw, not an SKBuffer: it must not be `unbuffer`ed
+        assert_eq!(batch.entries[0].1, b"raw-modcontact");
+        assert!(decode_contact_sync(&p::message(&[p::uint(1, 5)]).unwrap()).is_err());
     }
 
     #[test]

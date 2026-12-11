@@ -742,6 +742,57 @@ impl Client {
         Ok((messages, cursor))
     }
 
+    /// Pull the contact stream (`contactsync`, CGI 8674) until it stops.
+    ///
+    /// This is the cheap way to enumerate an address book: a handful of stream
+    /// pages instead of one `getcontact` call per two identities.
+    pub async fn sync_contacts(&self, max_pages: usize) -> Result<Vec<Contact>> {
+        let state = self.require_account()?;
+        let mut cursor: Vec<u8> = Vec::new();
+        let mut notify = 0u64;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for page in 0..max_pages {
+            let scene = if page == 0 {
+                wire::CONTACT_SCENE_LOGIN
+            } else {
+                wire::CONTACT_SCENE_CONTINUATION
+            };
+            let request = wire::contact_sync_request(&state, scene, notify, &cursor, &[])?;
+            let reply = self
+                .rpc(8674, "/cgi-bin/micromsg-bin/contactsync", &request)
+                .await?;
+            let batch = wire::decode_contact_sync(&reply)?;
+            if page == 0 {
+                notify = batch.continue_flags.first().copied().unwrap_or(0);
+            }
+            for (command, payload) in &batch.entries {
+                match *command {
+                    wire::CONTACT_SYNC_MOD => {
+                        if let Ok(contact) = wire::decode_contact(payload) {
+                            if seen.insert(contact.username.clone()) {
+                                out.push(contact);
+                            }
+                        }
+                    }
+                    wire::CONTACT_SYNC_DEL => {
+                        if let Ok(raw) = std::str::from_utf8(payload) {
+                            seen.remove(raw);
+                            out.retain(|c: &Contact| c.username != raw);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let more = batch.continue_flags.iter().any(|flag| *flag != 0);
+            if !more || batch.cursor == cursor || batch.cursor.is_empty() {
+                break;
+            }
+            cursor = batch.cursor;
+        }
+        Ok(out)
+    }
+
     /// Walk the `initcontact` pages and return every identity in the account.
     pub async fn contact_identities(&self, max_pages: usize) -> Result<Vec<String>> {
         let state = self.require_account()?;
