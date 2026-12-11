@@ -277,6 +277,18 @@ its test video from the user's own WeChat cache ("the smallest mp4 found"). That
 real clip out of their chat history was uploaded and sent as though it were a fixture.
 The sample is now named explicitly with `--video`, and the step is skipped otherwise.
 
+**The black video was a stub file, not the protocol.** After the thumbnail fix the
+recipient still saw a black picture with a correct duration and a working progress bar.
+The reason: the sample was taken from WeChat's own cache, and that cache keeps an mp4
+whose `moov` is complete while its `mdat` holds almost nothing - 198 KB with **7** H.264
+start codes, i.e. a frame or two. A player reads the duration from `moov`, finds no
+frames, and renders black. `scripts/inspect_mp4.py` now answers the question in a second;
+the cached file reads "looks like a stub", a complete clip reads "looks like real video".
+
+So video messages work when the file is a real video: a neutral 593 KB system clip (531 KB
+of `mdat`, 35 start codes) was accepted as id `6092209095383629607`. The image sending on
+the same upload and encryption path had already proved that path is sound.
+
 **The carrier sometimes closes without answering.** Twice during the live run a
 request came back as zero bytes (logged as `empty reply`, once from
 `sgshort.wechat.com`), which the client reported as `shortlink response has no header
