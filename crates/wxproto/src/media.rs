@@ -360,14 +360,124 @@ struct UploadRequest<'a> {
     local_name: &'a str,
 }
 
+/// A secondary representation carried inline in request 1.
+struct Inline<'a> {
+    object: &'a Object,
+    width: u32,
+    height: u32,
+}
+
+/// Assemble one `/uploadv3` request body. Split out from the uploader so the
+/// key set can be checked without a network round trip.
+#[allow(clippy::too_many_arguments)]
+fn upload_fields(
+    req: &UploadRequest<'_>,
+    object: &Object,
+    filetype: u32,
+    thumb: Option<&Inline<'_>>,
+    mid: Option<&Inline<'_>>,
+    index: usize,
+    chunk: &[u8],
+    start: usize,
+    end: usize,
+    seq: u32,
+) -> Result<Vec<u8>> {
+    let total = object.ciphertext.len();
+    let _ = (start, end);
+    let mut fields = Fields::new();
+    f(&mut fields, "acceptdupack", "1");
+    f(&mut fields, "advideoflag", "0");
+    f(&mut fields, "apptype", "0");
+    f(&mut fields, "authkey", req.config.auth_key.clone());
+    f(&mut fields, "blockmd5", hex::encode(md5(chunk)));
+    f(&mut fields, "clientostype", req.device_type.as_bytes().to_vec());
+    f(&mut fields, "clientversion", req.client_version.to_string());
+    f(&mut fields, "compresstype", "0");
+    f(&mut fields, "enablehit", "0");
+    f(&mut fields, "existancecheck", "0");
+    f(&mut fields, "filedata", chunk.to_vec());
+    f(&mut fields, "filedatamd5", hex::encode(md5(chunk)));
+    f(&mut fields, "filekey", object.file_key.clone());
+    f(&mut fields, "filemd5", hex::encode(md5(&object.ciphertext)));
+    f(&mut fields, "filetype", filetype.to_string());
+    f(&mut fields, "ipseq", "0");
+    f(&mut fields, "largesvideo", "0");
+    f(&mut fields, "lastretcode", "0");
+    f(&mut fields, "localname", percent(req.local_name));
+    f(&mut fields, "nettype", "1");
+    f(&mut fields, "nocheckaeskey", "1");
+    f(&mut fields, "rangeend", end.to_string());
+    f(&mut fields, "rangestart", start.to_string());
+    f(&mut fields, "rawfilemd5", hex::encode(md5_of_plain(object)));
+    f(&mut fields, "rawtotalsize", object.plaintext_len.to_string());
+    f(&mut fields, "safeproto", "1");
+    f(&mut fields, "seq", seq.to_string());
+    f(&mut fields, "sourceflag", "0");
+    f(&mut fields, "totalsize", total.to_string());
+    f(&mut fields, "touser", cdn_touser(req.destination)?);
+    f(&mut fields, "ver", req.config.version.to_string());
+    f(&mut fields, "weixinnum", req.config.uin.to_string());
+    f(&mut fields, "wxchattype", "0");
+    if index == 0 {
+        if let Some(mid) = &mid {
+            // The documented image key set always carries this group, so send it
+            // even when the object we are uploading is itself the mid image.
+            let m = mid.object;
+            f(&mut fields, "file_format", "0");
+            f(&mut fields, "mid_format", "0");
+            f(&mut fields, "midimgchecksum", format!("{:x}", adler32_zero_seed(&m.ciphertext)));
+            f(&mut fields, "midimgmd5", hex::encode(md5(&m.ciphertext)));
+            f(&mut fields, "midimgdata", m.ciphertext.clone());
+            f(&mut fields, "midimgrawsize", m.plaintext_len.to_string());
+            f(&mut fields, "midimgtotalsize", m.ciphertext.len().to_string());
+            f(&mut fields, "imgwidth", mid.width.to_string());
+            f(&mut fields, "imgheight", mid.height.to_string());
+        }
+    } else if filetype == 4 {
+        // The documented video first chunk carries this instead of midimg*.
+        f(&mut fields, "smallvideoflag", "0");
+    }
+    if index == 0 {
+        match &thumb {
+            Some(t) => {
+                let t = t.object;
+                f(&mut fields, "hasthumb", "1");
+                f(&mut fields, "thumbcrc", format!("{:x}", adler32_of(t)));
+                f(&mut fields, "encthumbcrc", format!("{:x}", adler32_zero_seed(&t.ciphertext)));
+                f(&mut fields, "thumbdata", t.ciphertext.clone());
+                f(&mut fields, "thumbtotalsize", t.ciphertext.len().to_string());
+                f(&mut fields, "rawthumbsize", t.plaintext_len.to_string());
+                f(&mut fields, "rawthumbmd5", hex::encode(md5_of_plain(t)));
+                f(&mut fields, "thumbfiletype", "3");
+            }
+            None => {
+                f(&mut fields, "hasthumb", "0");
+                f(&mut fields, "thumbtotalsize", "0");
+                f(&mut fields, "rawthumbsize", "0");
+                f(&mut fields, "encthumbcrc", "0");
+                f(&mut fields, "rawthumbmd5", "");
+            }
+        }
+    } else {
+        f(&mut fields, "hasthumb", "0");
+        f(&mut fields, "thumbtotalsize", "0");
+        f(&mut fields, "rawthumbsize", "0");
+        f(&mut fields, "encthumbcrc", "0");
+        f(&mut fields, "rawthumbmd5", "");
+    }
+
+    pack_fields(&fields)
+}
+
 /// Upload one object through `POST /uploadv3`, returning its CDN file id.
 async fn upload_object(
     req: &UploadRequest<'_>,
     object: &Object,
     filetype: u32,
-    thumb: Option<(&Object, u32, u32)>,
+    thumb: Option<Inline<'_>>,
+    mid: Option<Inline<'_>>,
 ) -> Result<String> {
-    let total = object.ciphertext.len();
+    let _total = object.ciphertext.len();
     let mut fileid = String::new();
     let chunks: Vec<&[u8]> = object.ciphertext.chunks(UPLOAD_CHUNK).collect();
     let seqs = chunks.len();
@@ -375,71 +485,7 @@ async fn upload_object(
         let start = index * UPLOAD_CHUNK;
         let end = start + chunk.len() - 1;
         let seq = (index + 1) as u32;
-        let mut fields = Fields::new();
-        f(&mut fields, "acceptdupack", "1");
-        f(&mut fields, "advideoflag", "0");
-        f(&mut fields, "apptype", "0");
-        f(&mut fields, "authkey", req.config.auth_key.clone());
-        f(&mut fields, "blockmd5", hex::encode(md5(chunk)));
-        f(&mut fields, "clientostype", req.device_type.as_bytes().to_vec());
-        f(&mut fields, "clientversion", req.client_version.to_string());
-        f(&mut fields, "compresstype", "0");
-        f(&mut fields, "enablehit", "0");
-        f(&mut fields, "existancecheck", "0");
-        f(&mut fields, "filedata", chunk.to_vec());
-        f(&mut fields, "filedatamd5", hex::encode(md5(chunk)));
-        f(&mut fields, "filekey", object.file_key.clone());
-        f(&mut fields, "filemd5", hex::encode(md5(&object.ciphertext)));
-        f(&mut fields, "filetype", filetype.to_string());
-        f(&mut fields, "ipseq", "0");
-        f(&mut fields, "largesvideo", "0");
-        f(&mut fields, "lastretcode", "0");
-        f(&mut fields, "localname", percent(req.local_name));
-        f(&mut fields, "nettype", "1");
-        f(&mut fields, "nocheckaeskey", "1");
-        f(&mut fields, "rangeend", end.to_string());
-        f(&mut fields, "rangestart", start.to_string());
-        f(&mut fields, "rawfilemd5", hex::encode(md5_of_plain(object)));
-        f(&mut fields, "rawtotalsize", object.plaintext_len.to_string());
-        f(&mut fields, "safeproto", "1");
-        f(&mut fields, "seq", seq.to_string());
-        f(&mut fields, "sourceflag", "0");
-        f(&mut fields, "totalsize", total.to_string());
-        f(&mut fields, "touser", cdn_touser(req.destination)?);
-        f(&mut fields, "ver", req.config.version.to_string());
-        f(&mut fields, "weixinnum", req.config.uin.to_string());
-        f(&mut fields, "wxchattype", "0");
-        if index == 0 {
-            match thumb {
-                Some((t, width, height)) => {
-                    f(&mut fields, "hasthumb", "1");
-                    f(&mut fields, "thumbcrc", format!("{:x}", adler32_of(t)));
-                    f(&mut fields, "encthumbcrc", format!("{:x}", adler32_zero_seed(&t.ciphertext)));
-                    f(&mut fields, "thumbdata", t.ciphertext.clone());
-                    f(&mut fields, "thumbtotalsize", t.ciphertext.len().to_string());
-                    f(&mut fields, "rawthumbsize", t.plaintext_len.to_string());
-                    f(&mut fields, "rawthumbmd5", hex::encode(md5_of_plain(t)));
-                    f(&mut fields, "thumbfiletype", "3");
-                    f(&mut fields, "imgwidth", width.to_string());
-                    f(&mut fields, "imgheight", height.to_string());
-                }
-                None => {
-                    f(&mut fields, "hasthumb", "0");
-                    f(&mut fields, "thumbtotalsize", "0");
-                    f(&mut fields, "rawthumbsize", "0");
-                    f(&mut fields, "encthumbcrc", "0");
-                    f(&mut fields, "rawthumbmd5", "");
-                }
-            }
-        } else {
-            f(&mut fields, "hasthumb", "0");
-            f(&mut fields, "thumbtotalsize", "0");
-            f(&mut fields, "rawthumbsize", "0");
-            f(&mut fields, "encthumbcrc", "0");
-            f(&mut fields, "rawthumbmd5", "");
-        }
-
-        let body = pack_fields(&fields)?;
+        let body = upload_fields(req, object, filetype, thumb.as_ref(), mid.as_ref(), index, chunk, start, end, seq)?;
         let mut reply = None;
         for ip in &req.config.endpoints {
             match cdn_post(*ip, "/uploadv3", &body, seq, Duration::from_secs(30)).await {
@@ -516,6 +562,8 @@ fn thumbnail(source: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
 pub struct ImageUpload {
     pub file_id: String,
     pub thumb_id: String,
+    pub width: u32,
+    pub height: u32,
     pub plaintext_bytes: usize,
     pub ciphertext_bytes: usize,
     pub thumb_plaintext_bytes: usize,
@@ -538,9 +586,15 @@ pub async fn upload_image(
     let aes_key = random::<16>()?;
     let object = Object::prepare(&plain, aes_key)?;
     let thumb = Object::prepare(&thumb_plain, aes_key)?;
+    let (w, h) = {
+        let decoded = image::load_from_memory(&plain)?;
+        (decoded.width(), decoded.height())
+    };
     let summary = ImageUpload {
         file_id: String::new(),
         thumb_id: String::new(),
+        width: w,
+        height: h,
         plaintext_bytes: object.plaintext_len,
         ciphertext_bytes: object.ciphertext.len(),
         thumb_plaintext_bytes: thumb.plaintext_len,
@@ -555,8 +609,23 @@ pub async fn upload_image(
         client_version: state.device.client_version,
         local_name: &name,
     };
-    let file_id = upload_object(&request, &object, 2, Some((&thumb, tw, th))).await?;
-    let thumb_id = upload_object(&request, &thumb, 3, None).await?;
+    let file_id = upload_object(
+        &request,
+        &object,
+        2,
+        Some(Inline {
+            object: &thumb,
+            width: tw,
+            height: th,
+        }),
+        Some(Inline {
+            object: &object,
+            width: w,
+            height: h,
+        }),
+    )
+    .await?;
+    let thumb_id = upload_object(&request, &thumb, 3, None, None).await?;
     let mut summary = summary;
     summary.file_id = file_id;
     summary.thumb_id = thumb_id;
@@ -578,6 +647,7 @@ pub async fn probe_image(
         "plaintext_bytes": summary.plaintext_bytes,
         "ciphertext_bytes": summary.ciphertext_bytes,
         "thumb_plaintext_bytes": summary.thumb_plaintext_bytes,
+        "size": {"width": summary.width, "height": summary.height},
         "thumbnail": {"width": tw, "height": th},
         "aes_key_hex": summary.aes_key_hex,
         "file_md5_hex": summary.file_md5_hex,
@@ -682,8 +752,19 @@ pub async fn send_video(
         client_version: state.device.client_version,
         local_name: &name,
     };
-    let video_id = upload_object(&request, &object, 4, Some((&thumb, tw, th))).await?;
-    let thumb_id = upload_object(&request, &thumb, 3, None).await?;
+    let video_id = upload_object(
+        &request,
+        &object,
+        4,
+        Some(Inline {
+            object: &thumb,
+            width: tw,
+            height: th,
+        }),
+        None,
+    )
+    .await?;
+    let thumb_id = upload_object(&request, &thumb, 3, None, None).await?;
 
     let client_id = format!("{}", unix_time()?);
     let body = p::message(&[
@@ -866,6 +947,135 @@ mod tests {
         let object = Object::prepare(&[7u8; 16], [1u8; 16]).unwrap();
         assert_eq!(object.ciphertext.len(), 32);
         assert_eq!(object.file_key.len(), 32);
+    }
+
+
+    /// The documented image key set must actually be produced, and the inline
+    /// groups must appear only on the first chunk. This runs without a network
+    /// round trip, which is the point of splitting `upload_fields` out.
+    #[test]
+    fn image_upload_carries_the_documented_key_set() {
+        let config = CdnConfig {
+            version: 3,
+            uin: 7,
+            auth_key: vec![1u8; 16],
+            endpoints: Vec::new(),
+        };
+        let req = UploadRequest {
+            config: &config,
+            destination: "dest",
+            device_type: "UnifiedPCLinux x86_64",
+            client_version: -227271398,
+            local_name: "a b.jpg",
+        };
+        let key = [5u8; 16];
+        let object = Object::prepare(&vec![9u8; 200_000], key).unwrap();
+        let thumb = Object::prepare(&vec![4u8; 1_000], key).unwrap();
+        let mid = Inline {
+            object: &object,
+            width: 1000,
+            height: 500,
+        };
+        let thumb_inline = Inline {
+            object: &thumb,
+            width: 10,
+            height: 20,
+        };
+
+        let first = object.ciphertext[..UPLOAD_CHUNK].to_vec();
+        let body = upload_fields(
+            &req,
+            &object,
+            2,
+            Some(&thumb_inline),
+            Some(&mid),
+            0,
+            &first,
+            0,
+            first.len() - 1,
+            1,
+        )
+        .unwrap();
+        let fields = unpack_fields(&body).unwrap();
+
+        for key in [
+            "acceptdupack",
+            "authkey",
+            "blockmd5",
+            "clientostype",
+            "clientversion",
+            "filedata",
+            "filedatamd5",
+            "file_format",
+            "filekey",
+            "filemd5",
+            "filetype",
+            "hasthumb",
+            "imgheight",
+            "imgwidth",
+            "localname",
+            "mid_format",
+            "midimgchecksum",
+            "midimgdata",
+            "midimgmd5",
+            "midimgrawsize",
+            "midimgtotalsize",
+            "rangeend",
+            "rangestart",
+            "rawfilemd5",
+            "rawthumbmd5",
+            "rawthumbsize",
+            "rawtotalsize",
+            "safeproto",
+            "seq",
+            "thumbcrc",
+            "thumbdata",
+            "thumbfiletype",
+            "thumbtotalsize",
+            "touser",
+            "ver",
+            "weixinnum",
+        ] {
+            assert!(fields.contains_key(key), "missing CDN key {key}");
+        }
+        assert_eq!(fields["filetype"], b"2");
+        assert_eq!(fields["touser"], cdn_touser("dest").unwrap().into_bytes());
+        assert_eq!(fields["weixinnum"], b"7");
+        assert_eq!(fields["rangestart"], b"0");
+        assert_eq!(fields["rangeend"], (first.len() - 1).to_string().into_bytes());
+        // the local name is percent escaped
+        assert_eq!(fields["localname"], b"a%20b.jpg");
+        // digests are over the plaintext where the spec says so
+        assert_eq!(fields["rawfilemd5"], hex::encode(md5_of_plain(&object)).into_bytes());
+        assert_eq!(fields["midimgrawsize"], object.plaintext_len.to_string().into_bytes());
+        assert_eq!(
+            fields["midimgtotalsize"],
+            object.ciphertext.len().to_string().into_bytes()
+        );
+
+        // A continuation chunk keeps the plain keys but drops the inline groups.
+        let second = object.ciphertext[UPLOAD_CHUNK..2 * UPLOAD_CHUNK].to_vec();
+        let body2 = upload_fields(
+            &req,
+            &object,
+            2,
+            Some(&thumb_inline),
+            Some(&mid),
+            1,
+            &second,
+            UPLOAD_CHUNK,
+            2 * UPLOAD_CHUNK - 1,
+            2,
+        )
+        .unwrap();
+        let f2 = unpack_fields(&body2).unwrap();
+        assert!(!f2.contains_key("thumbdata"));
+        assert!(!f2.contains_key("midimgdata"));
+        assert_eq!(f2["hasthumb"], b"0");
+        assert_eq!(f2["rangestart"], UPLOAD_CHUNK.to_string().into_bytes());
+        for key in ["filekey", "filemd5", "filetype", "totalsize", "seq"] {
+            assert!(f2.contains_key(key), "missing {key} on a continuation chunk");
+        }
     }
 
     #[test]
