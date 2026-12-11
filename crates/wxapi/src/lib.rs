@@ -1281,6 +1281,19 @@ fn set_device_name(name: &str) {
 }
 
 /// A plausible desktop name, e.g. "Alex's MacBookPro".
+/// The machine's own name when the host has one, else a plausible desktop name: a
+/// phone listing "MY-PC" reads better than "Mia's MacBookPro" on a machine that is
+/// not one.
+fn default_device_name() -> String {
+    if let Ok(host) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let host = host.trim().to_string();
+        if !host.is_empty() && host.len() <= 64 && !host.contains('\0') {
+            return host;
+        }
+    }
+    random_device_name()
+}
+
 fn random_device_name() -> String {
     const NAMES: &[&str] = &[
         "Alex", "Cindy", "Daniel", "Eric", "Fiona", "Grace", "Henry", "Ivan", "Jason", "Kevin",
@@ -1323,7 +1336,7 @@ fn resolve_device_name(state_dir: &std::path::Path, cli_name: Option<String>) ->
             }
         }
     }
-    let name = chosen.unwrap_or_else(random_device_name);
+    let name = chosen.unwrap_or_else(default_device_name);
     let _ = std::fs::create_dir_all(state_dir);
     if std::fs::read_to_string(&path).ok().as_deref().map(str::trim) != Some(name.as_str()) {
         let _ = std::fs::write(&path, format!("{name}\n"));
@@ -1476,6 +1489,16 @@ pub async fn main() -> Result<()> {
     // The installation device is pinned before anything else, so every QR
     // challenge and every restart reports the same identity.
     let device = pinned_device(&store, cli.device_type.as_deref())?;
+    println!(
+        "手机上将显示 / the phone will list this login as: 「{}」({}){}",
+        device_name(),
+        cli.device_type.clone().unwrap_or_else(|| "UnifiedPCLinux x86_64".into()),
+        if cli.device_name.is_some() || cli.device_type.is_some() {
+            ""
+        } else {
+            "  —— 想改的话，请在扫码前用 --device-name / --device-type"
+        }
+    );
     println!(
         "设备标识 / device id: {}…（{}，已随 state 目录固定）",
         device
