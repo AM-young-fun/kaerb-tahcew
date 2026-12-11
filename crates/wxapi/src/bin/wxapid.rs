@@ -1,0 +1,499 @@
+//! `wxapid` - the multi-tenant HTTP service.
+//!
+//! One process, many bound accounts. Every `/v1` call needs the API key from
+//! `WXAPI_API_KEY`; the only public routes are `/healthz` and a session's
+//! `qr.png` (a login prompt has to be embeddable in a page).
+//!
+//! ```text
+//! POST /v1/sessions                     -> {session_id, login_link, qr_url}
+//! GET  /v1/sessions/{id}                -> {status}
+//! GET  /v1/sessions/{id}/qr.png         -> image/png
+//! GET  /v1/sessions/{id}/events         -> text/event-stream
+//! GET  /v1/sessions/{id}/chats|contacts|messages
+//! POST /v1/sessions/{id}/send/text|image|video|voice
+//! POST /v1/sessions/{id}/sync
+//! DELETE /v1/sessions/{id}
+//! ```
+
+use axum::{
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt as _;
+use wxapi::db::Db;
+use wxapi::tenant::{MediaKind, Service, Webhook};
+
+#[derive(Clone)]
+struct Ctx {
+    service: Service,
+    api_key: String,
+    public_base: String,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let api_key = std::env::var("WXAPI_API_KEY").unwrap_or_default();
+    let bind = std::env::var("WXAPI_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("WXAPI_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8080);
+    let db_path = PathBuf::from(
+        std::env::var("WXAPI_DB").unwrap_or_else(|_| "data/wxapi.db".into()),
+    );
+    let incoming = std::env::var("WXAPI_INCOMING")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| db_path.parent().unwrap_or(std::path::Path::new(".")).join("incoming"));
+    let device_name = std::env::var("WXAPI_DEVICE_NAME")
+        .unwrap_or_else(|_| "wxapi-service".into());
+    let device_type = std::env::var("WXAPI_DEVICE_TYPE").ok().filter(|v| !v.is_empty());
+    let public_base = std::env::var("WXAPI_PUBLIC_URL")
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_string();
+    let max_sessions: usize = std::env::var("WXAPI_MAX_SESSIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let webhook = std::env::var("WXAPI_WEBHOOK_URL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(|url| Webhook {
+            url,
+            secret: std::env::var("WXAPI_WEBHOOK_SECRET")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+        });
+
+    let loopback = bind == "127.0.0.1" || bind == "::1" || bind == "localhost";
+    if api_key.trim().is_empty() {
+        if loopback {
+            eprintln!("warn: WXAPI_API_KEY is empty; only the loopback interface is exposed");
+        } else {
+            anyhow::bail!(
+                "refusing to listen on {bind} without WXAPI_API_KEY - set a key, or bind 127.0.0.1"
+            );
+        }
+    }
+
+    let db = Db::open(&db_path)?;
+    let service = Service::new(
+        db,
+        incoming,
+        device_name,
+        device_type,
+        if public_base.is_empty() {
+            None
+        } else {
+            Some(public_base.clone())
+        },
+        max_sessions,
+        webhook.clone(),
+    );
+    if let Some(hook) = &webhook {
+        println!("webhook: {}", hook.url);
+    }
+    let resumed = service.resume()?;
+    if resumed > 0 {
+        println!("resumed {resumed} bound session(s) from {}", db_path.display());
+    }
+
+    let ctx = Ctx {
+        service,
+        api_key,
+        public_base,
+    };
+    let app = router(ctx);
+    let addr = format!("{bind}:{port}");
+    println!("wxapid listening on http://{addr} (db: {})", db_path.display());
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn router(ctx: Ctx) -> Router {
+    let guarded = Router::new()
+        .route("/v1/sessions", get(list_sessions).post(create_session))
+        .route("/v1/sessions/{id}", get(session_status).delete(logout))
+        .route("/v1/sessions/{id}/events", get(events))
+        .route("/v1/sessions/{id}/chats", get(chats))
+        .route("/v1/sessions/{id}/contacts", get(contacts))
+        .route("/v1/sessions/{id}/messages", get(messages))
+        .route("/v1/sessions/{id}/sync", post(sync_now))
+        .route("/v1/sessions/{id}/send/text", post(send_text))
+        .route("/v1/sessions/{id}/send/image", post(send_image))
+        .route("/v1/sessions/{id}/send/video", post(send_video))
+        .route("/v1/sessions/{id}/send/voice", post(send_voice))
+        .route("/v1/sessions/{id}/probe/image", post(probe_image))
+        .route_layer(middleware::from_fn_with_state(ctx.clone(), require_key));
+
+    // No key: a webpage has to be able to point an <img> at the QR, and the
+    // session id is 128 random bits.
+    let public = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/sessions/{id}/qr.png", get(qr_png));
+
+    public.merge(guarded).with_state(ctx)
+}
+
+async fn require_key(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let header_key = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let provided = bearer.or(header_key).unwrap_or("");
+    if !ctx.api_key.is_empty() && constant_time_eq(provided, &ctx.api_key) {
+        return Ok(next.run(request).await);
+    }
+    if ctx.api_key.is_empty() {
+        // Loopback-only deployments may run without a key; everything else was
+        // refused at startup.
+        return Ok(next.run(request).await);
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        let text = format!("{error:#}");
+        let status = if text.contains("not bound yet") {
+            StatusCode::CONFLICT
+        } else if text.contains("no contact matches") || text.contains("not found") {
+            StatusCode::NOT_FOUND
+        } else if text.starts_with("give either") || text.contains("bad request") {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        ApiError(status, text)
+    }
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "ok": true, "service": "wxapid" }))
+}
+
+async fn create_session(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    let (id, login_link) = ctx.service.create().await?;
+    let qr_path = format!("/v1/sessions/{id}/qr.png");
+    let qr_url = if ctx.public_base.is_empty() {
+        qr_path.clone()
+    } else {
+        format!("{}{}", ctx.public_base, qr_path)
+    };
+    Ok(Json(json!({
+        "session_id": id,
+        "status": "pending",
+        "login_link": login_link,
+        "qr_path": qr_path,
+        "qr_url": qr_url,
+        "expires_in": 15 * 60,
+    })))
+}
+
+async fn list_sessions(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    let rows = ctx.service.db().list_sessions()?;
+    let sessions: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "session_id": row.id,
+                "status": row.status,
+                "own_username": row.own_username,
+                "uin": row.uin,
+                "created_at": row.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+async fn session_status(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let row = ctx
+        .service
+        .db()
+        .session(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown session {id}")))?;
+    let qr_path = format!("/v1/sessions/{id}/qr.png");
+    let qr_url = if ctx.public_base.is_empty() {
+        qr_path
+    } else {
+        format!("{}{}", ctx.public_base, qr_path)
+    };
+    Ok(Json(json!({
+        "session_id": row.id,
+        "status": row.status,
+        "bound": row.status == "bound",
+        "login_link": row.login_link,
+        "qr_url": qr_url,
+        "own_username": row.own_username,
+        "uin": row.uin,
+        "created_at": row.created_at,
+    })))
+}
+
+async fn qr_png(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let png = ctx
+        .service
+        .db()
+        .qr_png(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no QR issued for this session".into()))?;
+    let mut response = png.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("image/png"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+async fn logout(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    ctx.service.logout(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    peer: Option<String>,
+    #[serde(default)]
+    refresh: Option<bool>,
+}
+
+async fn chats(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let chats = ctx.service.db().chats(&id, query.limit.unwrap_or(50))?;
+    Ok(Json(json!({ "chats": chats })))
+}
+
+async fn contacts(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if query.refresh.unwrap_or(false) {
+        ctx.service.refresh_contacts(&id).await?;
+    }
+    let contacts = ctx.service.db().contacts(&id)?;
+    Ok(Json(json!({ "contacts": contacts })))
+}
+
+async fn messages(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let messages = ctx
+        .service
+        .db()
+        .messages(&id, query.peer.as_deref(), query.limit.unwrap_or(50))?;
+    Ok(Json(json!({ "peer": query.peer, "messages": messages })))
+}
+
+async fn events(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let account = ctx.service.ensure_loaded(&id)?;
+    let ready = tokio_stream::once(Ok(Event::default()
+        .event("ready")
+        .data(json!({ "session_id": id, "ok": true }).to_string())));
+    let live = BroadcastStream::new(account.events.subscribe()).map(|item| {
+        let payload = match item {
+            Ok(value) => value.to_string(),
+            Err(_) => json!({ "type": "lagged" }).to_string(),
+        };
+        Ok(Event::default().event("message").data(payload))
+    });
+    Ok(Sse::new(ready.chain(live)).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Deserialize)]
+struct TextBody {
+    to: String,
+    text: String,
+}
+
+async fn send_text(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<TextBody>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        ctx.service.send_text(&id, &body.to, &body.text).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct MediaBody {
+    to: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    seconds: Option<u32>,
+    #[serde(default)]
+    duration_ms: Option<u32>,
+    #[serde(default)]
+    keep: bool,
+}
+
+async fn send_image(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<MediaBody>,
+) -> Result<Json<Value>, ApiError> {
+    let value = ctx
+        .service
+        .send_media(
+            &id,
+            &body.to,
+            body.url.as_deref(),
+            body.path.as_deref(),
+            MediaKind::Image,
+            0,
+            0,
+            body.keep,
+        )
+        .await?;
+    Ok(Json(value))
+}
+
+async fn send_video(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<MediaBody>,
+) -> Result<Json<Value>, ApiError> {
+    let value = ctx
+        .service
+        .send_media(
+            &id,
+            &body.to,
+            body.url.as_deref(),
+            body.path.as_deref(),
+            MediaKind::Video,
+            body.seconds.unwrap_or(3),
+            0,
+            body.keep,
+        )
+        .await?;
+    Ok(Json(value))
+}
+
+async fn send_voice(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<MediaBody>,
+) -> Result<Json<Value>, ApiError> {
+    let value = ctx
+        .service
+        .send_media(
+            &id,
+            &body.to,
+            body.url.as_deref(),
+            body.path.as_deref(),
+            MediaKind::Voice,
+            0,
+            body.duration_ms.unwrap_or(3000),
+            body.keep,
+        )
+        .await?;
+    Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+struct ProbeBody {
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn probe_image(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<ProbeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let to = match body.to {
+        Some(to) => ctx.service.resolve(&id, &to)?,
+        None => ctx
+            .service
+            .db()
+            .session(&id)?
+            .and_then(|row| row.own_username)
+            .ok_or_else(|| ApiError(StatusCode::CONFLICT, "session is not bound".into()))?,
+    };
+    let value = ctx
+        .service
+        .probe_image(&id, &to, body.url.as_deref(), body.path.as_deref())
+        .await?;
+    Ok(Json(value))
+}
+
+async fn sync_now(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let count = ctx.service.sync_now(&id).await?;
+    Ok(Json(json!({ "new_messages": count })))
+}

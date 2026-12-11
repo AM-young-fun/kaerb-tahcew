@@ -73,6 +73,31 @@ guessing, and an unknown one is a 404 rather than a silent misdelivery.
 The challenge is good for about **three minutes** and is replaced automatically,
 so read `login-qr.png` (or `/api/qr`) right before scanning.
 
+## Service mode: `wxapid` (multi-tenant)
+
+The binary above drives **one** account from the local machine. `wxapid` is the
+same protocol behind a small service that hosts **many** bound accounts, keeps
+them in SQLite, and is meant to be deployed in Docker and called over the
+network.
+
+```text
+$ WXAPI_API_KEY=... wxapid          # binds 127.0.0.1:8080 by default
+POST /v1/sessions                   -> {session_id, login_link, qr_url}
+GET  /v1/sessions/{id}              -> pending / scanned / approved / bound
+GET  /v1/sessions/{id}/qr.png       -> the QR a page can embed (no key)
+GET  /v1/sessions/{id}/events        -> text/event-stream of new messages
+GET  /v1/sessions/{id}/chats|contacts|messages
+POST /v1/sessions/{id}/send/text|image|video|voice
+DELETE /v1/sessions/{id}            -> logout, drop the session's data
+```
+
+`docker build -t wxapid .` and `docker compose up -d` are wired up in the repo;
+configuration is all environment (`WXAPI_API_KEY`, `WXAPI_DB`, `WXAPI_PUBLIC_URL`,
+`WXAPI_DEVICE_NAME`, `WXAPI_WEBHOOK_URL`, …). New messages can be streamed over
+SSE **or** POSTed to a webhook. Full contract, error codes and safety notes:
+[docs/INTEGRATION.md](docs/INTEGRATION.md); the webhook body and signature:
+[docs/WEBHOOK.md](docs/WEBHOOK.md).
+
 ## Why this shape
 
 The native client protocol is the only surface that gives a *personal* account

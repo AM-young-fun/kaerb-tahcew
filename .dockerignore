@@ -1,0 +1,9 @@
+target
+**/target
+.git
+.git/**
+data
+**/data
+*.log
+rehearsal
+deploy

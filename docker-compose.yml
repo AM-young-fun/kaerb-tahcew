@@ -1,0 +1,26 @@
+# docker compose up -d
+#
+# Put WXAPI_API_KEY in the environment (or in a .env file next to this file):
+#   WXAPI_API_KEY=... WXAPI_PUBLIC_URL=https://wx-api.example.com docker compose up -d
+services:
+  wxapid:
+    build: .
+    image: wxapid:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      WXAPI_API_KEY: ${WXAPI_API_KEY:?set WXAPI_API_KEY}
+      # What the QR URL is built from. Point it at the address your callers use.
+      WXAPI_PUBLIC_URL: ${WXAPI_PUBLIC_URL:-http://localhost:8080}
+      WXAPI_DEVICE_NAME: ${WXAPI_DEVICE_NAME:-wxapi-service}
+      WXAPI_DEVICE_TYPE: ${WXAPI_DEVICE_TYPE:-}
+      WXAPI_MAX_SESSIONS: ${WXAPI_MAX_SESSIONS:-32}
+      # New messages are POSTed here as well as streamed over SSE.
+      WXAPI_WEBHOOK_URL: ${WXAPI_WEBHOOK_URL:-}
+      WXAPI_WEBHOOK_SECRET: ${WXAPI_WEBHOOK_SECRET:-}
+    volumes:
+      - wxapid-data:/data
+
+volumes:
+  wxapid-data:
