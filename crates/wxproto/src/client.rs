@@ -667,8 +667,18 @@ impl Client {
             }
             if code != 0 {
                 eprintln!("secmanualauth returned {code}");
+                // The service usually explains itself; say so, since a bare
+                // number is not actionable.
+                if let Some(text) = wire::auth_error_text(&reply) {
+                    eprintln!("服务端说明 / server says: {text}");
+                }
             }
-            ensure!(code == 0, "account authentication returned {code}");
+            match wire::auth_error_text(&reply) {
+                Some(text) if code != 0 => {
+                    ensure!(code == 0, "account authentication returned {code}: {text}")
+                }
+                _ => ensure!(code == 0, "account authentication returned {code}"),
+            }
             let (long_host, short_host) = self.hosts();
             let account = reduce_auth(
                 &reply,
