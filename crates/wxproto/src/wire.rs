@@ -630,7 +630,7 @@ pub fn typed_send_request(
     typed_send_request_with_source(destination, content, msg_type, created_at, client_id, None)
 }
 
-/// As [	yped_send_request], with an optional MsgSource appended as item
+/// As [`typed_send_request`], with an optional MsgSource appended as item
 /// field 6. An empty source is omitted entirely rather than sent empty.
 pub fn typed_send_request_with_source(
     destination: &str,
@@ -1010,8 +1010,7 @@ mod tests {
                     p::bytes(
                         2,
                         &p::message(&[p::uint(1, u64::from(*k)), p::uint(2, u64::from(*v))]).unwrap(),
-                    )
-                    .into(),
+                    ),
                 );
             }
             p::message(&out).unwrap()
