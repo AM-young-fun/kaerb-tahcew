@@ -6,10 +6,8 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[[bin]]
-name = "wxapi"
-path = "src/main.rs"
-
+# src/lib.rs holds the app so tests can drive handlers directly; src/main.rs
+# is the three-line binary on top of it.
 [dependencies]
 wxproto = { path = "../wxproto" }
 anyhow.workspace = true
@@ -18,3 +16,9 @@ serde_json.workspace = true
 tokio.workspace = true
 axum.workspace = true
 image.workspace = true
+
+[dev-dependencies]
+# the shared offline mock needs these
+p256.workspace = true
+qrcode.workspace = true
+rand_core.workspace = true

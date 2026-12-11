@@ -1,0 +1,199 @@
+//! The HTTP handlers, driven directly against the shared offline mock.
+//!
+//! No HTTP client: `axum` handlers are plain functions, so the test calls them
+//! with the extractors they declare. That covers resolution, the JSON shapes and
+//! the error codes without another dependency.
+
+#[path = "../../wxproto/tests/mock/mod.rs"]
+mod mock;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde_json::Value;
+use mock::{Mock, FRIEND, OWN_USERNAME, PEER, ROOM};
+use wxproto::client::{Client, LoginStatus};
+
+async fn logged_in_app(mock: &Arc<Mock>) -> Result<wxapi::App> {
+    std::env::set_var("WXPROTO_PIN_OVERRIDE_PEM", mock.longterm_pem.clone());
+    let client = Client::new(Duration::from_secs(10));
+    client.set_hosts("127.0.0.1", "127.0.0.1")?;
+    let mut attempt = client.start_qr_login("api-test").await?;
+    for _ in 0..10 {
+        if client.poll_login(&mut attempt).await? == LoginStatus::Approved {
+            break;
+        }
+    }
+    let account = client.complete_login(&mut attempt).await?;
+    assert_eq!(account.own_username, OWN_USERNAME);
+
+    let root = std::env::temp_dir().join("wxapi-api-test");
+    let store = wxproto::store::AccountStore::new(&root);
+    store.save_account(&account)?;
+    let state = Arc::new(Mutex::new(wxapi::LocalState::default()));
+    state.lock().unwrap().own_username = account.own_username.clone();
+    Ok(wxapi::App::new(client, store, state))
+}
+
+#[tokio::test]
+async fn handlers_work_against_the_mock() -> Result<()> {
+    let mock = Arc::new(Mock::new()?);
+    let (serving, serving_cdn) = mock::start(mock.clone()).await?;
+    let app = logged_in_app(&mock).await?;
+    let client = app.client.clone();
+
+    // status reports the logged-in account and the pending link
+    let body = wxapi::status(State(app.clone())).await.0;
+    assert_eq!(body["logged_in"], true);
+    assert_eq!(body["own_username"], OWN_USERNAME);
+    assert_eq!(body["contacts"], 0);
+
+    // contacts come from the address book and land in the local state
+    let body = wxapi::contacts(
+        State(app.clone()),
+        Query(wxapi::RefreshQuery { refresh: true }),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .0;
+    let list = body.as_array().expect("an array of contacts");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["username"], FRIEND);
+    assert_eq!(list[0]["display"], "备注");
+    assert_eq!(list[0]["is_group"], false);
+
+    // a send resolves the display name through that address book
+    let body = wxapi::send_text(
+        State(app.clone()),
+        Json(wxapi::TextBody {
+            to: "备注".to_string(),
+            text: "hi from the api".to_string(),
+        }),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .0;
+    assert_eq!(body["to"], FRIEND, "the display name should resolve");
+    assert_eq!(body["receipt"]["accepted"], true);
+    assert_eq!(
+        mock.state.lock().unwrap().sent_text.last().map(String::as_str),
+        Some("hi from the api")
+    );
+
+    // an unknown name is a 404, and nothing is sent
+    let error = wxapi::send_text(
+        State(app.clone()),
+        Json(wxapi::TextBody {
+            to: "nobody".to_string(),
+            text: "x".to_string(),
+        }),
+    )
+    .await
+    .expect_err("unknown recipient");
+    assert_eq!(error.0, StatusCode::NOT_FOUND);
+    assert!(error.1.contains("nobody"));
+
+    // sync folds a message in, and the chat list shows it as unread
+    let synced = wxapi::sync(State(app.clone()))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .0;
+    assert_eq!(synced["new_messages"], 1);
+    let body = wxapi::chats(State(app.clone())).await.0;
+    let list = body["chats"].as_array().expect("a chat list");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["peer"], PEER);
+    assert_eq!(list[0]["unread"], 1);
+    assert_eq!(list[0]["last_text"], "hello from the mock");
+
+    // history for that peer, and the group-only listing
+    let body = wxapi::history(
+        State(app.clone()),
+        Query(wxapi::HistoryQuery {
+            peer: PEER.to_string(),
+            limit: 10,
+        }),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .0;
+    assert_eq!(body["peer"], PEER);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][0]["text"], "hello from the mock");
+
+    let groups = wxapi::groups(State(app.clone())).await.0;
+    assert!(groups.as_array().expect("an array").is_empty());
+
+    let body = wxapi::room(State(app.clone()), Query(wxapi::PeerQuery { peer: ROOM.into() }))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .0;
+    assert_eq!(body["members"].as_array().unwrap().len(), 2);
+
+    // media: probe sends nothing, then an image goes out
+    let image = std::env::temp_dir().join("wxapi-api-test.png");
+    image::DynamicImage::new_rgb8(64, 48).save_with_format(&image, image::ImageFormat::Png)?;
+    let body = wxapi::probe_image(
+        State(app.clone()),
+        Json(wxapi::ProbeBody {
+            path: image.display().to_string(),
+            to: Some(FRIEND.to_string()),
+        }),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .0;
+    assert_eq!(body["report"]["endpoints"][0], "127.0.0.1");
+    assert_eq!(body["to"], FRIEND);
+    assert_eq!(mock.state.lock().unwrap().sent_text.len(), 1, "probe sends nothing");
+
+    let body = wxapi::send_image(
+        State(app.clone()),
+        Json(wxapi::MediaBody {
+            to: FRIEND.to_string(),
+            path: image.display().to_string(),
+            seconds: None,
+            duration_ms: None,
+        }),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .0;
+    assert_eq!(body["result"]["accepted"], true);
+
+    // and a group send goes to the room id untouched
+    let body = wxapi::send_text(
+        State(app.clone()),
+        Json(wxapi::TextBody {
+            to: ROOM.to_string(),
+            text: "hi room".to_string(),
+        }),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .0;
+    assert_eq!(body["to"], ROOM);
+
+
+    // the QR asset and the published link, which the console path fills in
+    let attempt = client.start_qr_login("api-test-again").await?;
+    assert!(!attempt.qr_png.is_empty());
+    assert!(wxapi::qr_png_handler(State(app.clone())).await.is_err(), "no PNG cached yet");
+    assert_eq!(wxapi::status(State(app.clone())).await.0["login_link"], Value::Null);
+    app.qr_png.lock().unwrap().replace(attempt.qr_png.clone());
+    *app.login_link.lock().unwrap() = Some(attempt.login_link());
+    assert_eq!(wxapi::qr_png_handler(State(app.clone())).await.unwrap(), attempt.qr_png);
+    let link = wxapi::status(State(app.clone())).await.0["login_link"].clone();
+    assert_eq!(link.as_str().unwrap(), attempt.login_link());
+    assert!(link.as_str().unwrap().starts_with("https://login.weixin.qq.com/l/"));
+    // the second challenge is independent of the logged-in account
+    assert_eq!(app.client.hosts().0, "127.0.0.1");
+
+    serving.abort();
+    serving_cdn.abort();
+    Ok(())
+}
