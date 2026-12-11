@@ -84,6 +84,17 @@ Live against the real service, from this repo's code (see
 
 39 unit tests cover the primitives and every codec's known-answer vectors.
 
+## Quick start on this machine
+
+`powershell
+scriptsun.ps1                 # build, scan, read-only self check + one text to 测试联系人
+scriptsun.ps1 -NoBuild        # reuse the binary
+scriptsuild.ps1               # just build (stops a running server first)
+`
+
+scripts\run.ps1 -h-style options are in the file header. On Linux the scripts
+are unnecessary.
+
 ## Build
 
 Linux (no extra setup):
