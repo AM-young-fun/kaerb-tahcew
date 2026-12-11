@@ -83,6 +83,21 @@ try {
 } catch {
     $urlReceipt = "error: " + $_.Exception.Message
 }
+# A group, the step after a contact works: send to a …@chatroom and read its
+# roster. Both go through code paths a one-to-one send never touches.
+$groupReceipt = ""
+$roster = ""
+try {
+    $groupAnswer = Invoke-RestMethod -Method Post "http://127.0.0.1:8767/api/send/text" `
+        -ContentType "application/json" `
+        -Body '{"to":"2222@chatroom","text":"[wxapi] rehearsal group text"}'
+    $groupReceipt = $groupAnswer | ConvertTo-Json -Depth 6 -Compress
+    $roster = (Invoke-RestMethod "http://127.0.0.1:8767/api/room?peer=2222@chatroom") | ConvertTo-Json -Depth 6 -Compress
+} catch {
+    $groupReceipt = "error: " + $_.Exception.Message
+    $roster = "error: " + $_.Exception.Message
+}
+
 Stop-Process -Id $fileServer.Id -Force -ErrorAction SilentlyContinue
 
 Stop-Process -Id $wxapi.Id -Force -ErrorAction SilentlyContinue
@@ -152,10 +167,12 @@ $checks = @{
     "the event stream said ready" = "event: ready"
     "the event stream pushed a message" = '"type":"message"'
     "an image sent by url was accepted" = '"accepted":true'
+    "a group text was accepted" = '"to":"2222@chatroom"'
+    "the group roster came back" = '"member_count"'
     "the second start did not re-scan" = "found a saved account"
 }
 Write-Host "`n===== result ====="
-$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt"
+$all = "$out`n$err`n$second`n$third`n$thirdErr`n$events`n$urlReceipt`n$groupReceipt`n$roster"
 $failed = 0
 foreach ($name in $checks.Keys) {
     if ($all -match [regex]::Escape($checks[$name])) {
