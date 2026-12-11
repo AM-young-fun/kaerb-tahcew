@@ -153,6 +153,11 @@ curl -s -X POST $BASE/v1/sessions/$SID/send/voice \
   -d '{"to":"wxid_abc","path":"/data/a.wav","duration_ms":3000}'
 ```
 
+# 文件（附件），和其他发送同一套：path 或 url
+curl -s -X POST $BASE/v1/sessions/$SID/send/file \
+  -H "x-api-key: $KEY" -H "content-type: application/json" \
+  -d '{"to":"张三","path":"notes.txt"}'
+
 - `to`：`wxid_…`、`…@chatroom`，或通讯录里的备注/昵称（服务端解析）。
 - `path` / `url` 二选一；`url` 会下载到 `WXAPI_INCOMING`，发完删除，加 `"keep": true` 保留。
 - 返回：`{"to":"…","result":{"accepted":true,"server_message_id":"…","message_type":1}}`。

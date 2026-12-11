@@ -104,6 +104,9 @@ try {
         Write-Host ("      unbound " + $name + " -> " + $code)
     }
     $sendCode = StatusOfBody "Post" "$base/v1/sessions/$sid/send/text" $key '{"to":"wxid_nobody","text":"smoke"}'
+    $fileCode = StatusOfBody "Post" "$base/v1/sessions/$sid/send/file" $key '{"to":"wxid_nobody","path":"C:\\nope\\a.txt"}'
+    $results["send/file is a route, not a 404"] = ($fileCode -ne 404)
+    Write-Host ("      unbound send/file -> " + $fileCode)
     $results["an unbound send answers 4xx or 503, not 500"] = ($sendCode -ge 400 -and $sendCode -lt 600 -and $sendCode -ne 500)
     Write-Host ("      unbound send/text -> " + $sendCode)
 

@@ -371,6 +371,7 @@ impl Service {
             MediaKind::Voice => {
                 media::send_voice(&account.client, &to, path.as_path(), duration_ms).await
             }
+            MediaKind::File => media::send_file(&account.client, &to, path.as_path()).await,
         };
         if temporary {
             let _ = std::fs::remove_file(&path);
@@ -419,6 +420,7 @@ pub enum MediaKind {
     Image,
     Video,
     Voice,
+    File,
 }
 
 impl Service {

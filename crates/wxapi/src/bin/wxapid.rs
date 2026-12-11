@@ -10,7 +10,7 @@
 //! GET  /v1/sessions/{id}/qr.png         -> image/png
 //! GET  /v1/sessions/{id}/events         -> text/event-stream
 //! GET  /v1/sessions/{id}/chats|contacts|messages
-//! POST /v1/sessions/{id}/send/text|image|video|voice
+//! POST /v1/sessions/{id}/send/text|image|video|voice|file
 //! POST /v1/sessions/{id}/sync
 //! DELETE /v1/sessions/{id}
 //! ```
@@ -137,6 +137,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/sessions/{id}/send/image", post(send_image))
         .route("/v1/sessions/{id}/send/video", post(send_video))
         .route("/v1/sessions/{id}/send/voice", post(send_voice))
+            .route("/v1/sessions/{id}/send/file", post(send_file))
         .route("/v1/sessions/{id}/probe/image", post(probe_image))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), require_key));
 
@@ -434,6 +435,27 @@ async fn send_video(
             body.path.as_deref(),
             MediaKind::Video,
             body.seconds.unwrap_or(3),
+            0,
+            body.keep,
+        )
+        .await?;
+    Ok(Json(value))
+}
+
+async fn send_file(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<MediaBody>,
+) -> Result<Json<Value>, ApiError> {
+    let value = ctx
+        .service
+        .send_media(
+            &id,
+            &body.to,
+            body.url.as_deref(),
+            body.path.as_deref(),
+            MediaKind::File,
+            0,
             0,
             body.keep,
         )
