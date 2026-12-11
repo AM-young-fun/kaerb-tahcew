@@ -99,6 +99,50 @@ pub fn decode_qr(input: &[u8]) -> Result<QrResponse> {
     })
 }
 
+/// `extdeviceuploadlaninfo` (CGI 22312): advertise the local addresses a phone
+/// on the same LAN could reach, in reply to a risk challenge.
+pub fn lan_request(
+    profile: &DeviceProfile,
+    identifier: &[u8],
+    addresses: &[(String, u16)],
+) -> Result<Vec<u8>> {
+    ensure!(
+        !identifier.is_empty() && identifier.len() <= 4096,
+        "invalid login identifier"
+    );
+    ensure!(
+        !addresses.is_empty() && addresses.len() <= 64,
+        "no local addresses to advertise"
+    );
+    let mut entries = Vec::new();
+    for (ip, port) in addresses {
+        ensure!(!ip.is_empty() && ip.len() <= 64, "invalid local address");
+        entries.push(p::bytes(
+            1,
+            &p::message(&[p::bytes(1, ip.as_bytes()), p::uint(2, u64::from(*port))])?,
+        ));
+    }
+    p::message(&[
+        p::bytes(1, &base_request(profile, 0, 0)?),
+        p::bytes(2, &p::message(&entries)?),
+        p::bytes(3, identifier),
+        p::bytes(4, &p::buffer(&crate::crypto::random::<16>()?)),
+    ])
+}
+
+/// Response of [`lan_request`]: the token the phone is expected to present.
+pub fn decode_lan(input: &[u8]) -> Result<String> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ensure!(code == 0, "LAN upload returned {code}");
+    let token = std::str::from_utf8(p::data(&f, 2)?)?.to_string();
+    ensure!(
+        !token.is_empty() && token.len() <= 4096,
+        "invalid LAN token"
+    );
+    Ok(token)
+}
+
 pub fn poll_request(profile: &DeviceProfile, identifier: &[u8], unix_time_ms: u64) -> Result<Vec<u8>> {
     ensure!(
         !identifier.is_empty() && identifier.len() <= 4096,
@@ -881,6 +925,37 @@ mod tests {
         assert_eq!(p::scalar(&item, 3).unwrap(), 1);
         assert_eq!(p::data(&p::decode(p::data(&item, 1).unwrap()).unwrap(), 1).unwrap(), b"u");
         assert!(text_send_request("u", "hi", 0, 7).is_err());
+    }
+
+    #[test]
+    fn lan_request_shape_and_reply() {
+        let device = DeviceProfile::generate().unwrap();
+        let request = lan_request(
+            &device,
+            b"id",
+            &[("192.168.8.178".to_string(), 8080)],
+        )
+        .unwrap();
+        let f = p::decode(&request).unwrap();
+        assert!(p::data(&f, 1).unwrap().len() > 4);
+        let entries = p::decode(p::data(&f, 2).unwrap()).unwrap();
+        assert_eq!(entries.len(), 1);
+        let p::Value::Bytes(raw_entry) = &entries[0].value else {
+            panic!("entry is not bytes")
+        };
+        let entry = p::decode(raw_entry).unwrap();
+        assert_eq!(p::data(&entry, 1).unwrap(), b"192.168.8.178");
+        assert_eq!(p::scalar(&entry, 2).unwrap(), 8080);
+        assert_eq!(p::data(&f, 3).unwrap(), b"id");
+        assert!(!p::data(&f, 4).unwrap().is_empty());
+
+        let reply = p::message(&[
+            p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+            p::bytes(2, b"synthetic-token"),
+        ])
+        .unwrap();
+        assert_eq!(decode_lan(&reply).unwrap(), "synthetic-token");
+        assert!(lan_request(&device, b"id", &[]).is_err());
     }
 
     #[test]

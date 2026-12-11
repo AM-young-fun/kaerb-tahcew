@@ -155,6 +155,8 @@ pub struct LoginAttempt {
     pub status: LoginStatus,
     pub credential3: Option<Vec<u8>>,
     pub credential4: Option<Vec<u8>>,
+    /// The server asked for a LAN risk proof and we have already answered once.
+    pub lan_uploaded: bool,
 }
 
 impl LoginAttempt {
@@ -193,6 +195,7 @@ impl LoginAttempt {
             status,
             credential3,
             credential4,
+            lan_uploaded: false,
         })
     }
 
@@ -450,6 +453,7 @@ impl Client {
             status: LoginStatus::Pending,
             credential3: None,
             credential4: None,
+            lan_uploaded: false,
         })
     }
 
@@ -477,6 +481,27 @@ impl Client {
             attempt.cookie = cookie;
         }
         let response = wire::decode_poll(&reply, &attempt.notify_key)?;
+
+        // A LAN risk challenge is *not* approval: the server wants the phone to
+        // reach this host over the local network. Counting it as approval ended
+        // in "approved login lacks credentials" and burned a scan.
+        if response.lan_challenge && matches!(response.status, Some(0..=2)) {
+            if !attempt.lan_uploaded {
+                attempt.lan_uploaded = true;
+                match self.lan_upload(attempt).await {
+                    Ok(token) => eprintln!(
+                        "服务端要求局域网校验，已上报本机地址 (token {}…)",
+                        &token[..token.len().min(8)]
+                    ),
+                    Err(e) => eprintln!("局域网校验上报失败 / LAN upload failed: {e:#}"),
+                }
+            }
+            attempt.credential3 = None;
+            attempt.credential4 = None;
+            attempt.status = LoginStatus::Scanned;
+            return Ok(attempt.status);
+        }
+
         if let Some(status) = response.status {
             attempt.status = match status {
                 0 if attempt.status == LoginStatus::Scanned => LoginStatus::Scanned,
@@ -491,6 +516,26 @@ impl Client {
             }
         }
         Ok(attempt.status)
+    }
+
+    /// Answer a LAN risk challenge with this host's primary IPv4 address.
+    async fn lan_upload(&self, attempt: &mut LoginAttempt) -> Result<String> {
+        let address =
+            primary_local_ipv4().ok_or_else(|| anyhow::anyhow!("no local IPv4 address"))?;
+        let request =
+            wire::lan_request(&attempt.device, &attempt.identifier, &[(address, 8080)])?;
+        let (reply, cookie) = self
+            .prelogin(
+                22312,
+                "/cgi-bin/micromsg-bin/extdeviceuploadlaninfo",
+                &request,
+                &attempt.cookie,
+            )
+            .await?;
+        if !cookie.is_empty() {
+            attempt.cookie = cookie;
+        }
+        wire::decode_lan(&reply)
     }
 
     /// Exchange an approved challenge for real credentials.
@@ -678,6 +723,17 @@ impl Client {
         self.rpc(282, "/cgi-bin/micromsg-bin/logout", &request).await?;
         self.invalidate_ticket();
         Ok(())
+    }
+}
+
+/// This host's primary IPv4, without an interface-enumeration crate: connecting
+/// a datagram socket makes the kernel pick the outbound address.
+fn primary_local_ipv4() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("223.5.5.5:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4.to_string()),
+        _ => None,
     }
 }
 
