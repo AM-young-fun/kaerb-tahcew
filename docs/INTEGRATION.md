@@ -269,6 +269,14 @@ WXAPI_PROXY=socks5://user:pass@proxy.example.com:1080
 生效范围：MMTLS 长/短连接、CDN 媒体上传、URL 下载、webhook 与 Mochi 回调。
 启动日志会打印 `egress via SOCKS5 host:port (auth: yes/no)`。
 
+代理链路的每一步（连代理、问候、认证、CONNECT、回包）各有 10–15 秒独立超时，
+失败信息会指明是哪一步，例如：
+
+```
+connect to proxy host:port (is the proxy up, and is this host's IP allow-listed?) timed out
+proxy CONNECT reply for long.weixin.qq.com:80 (does the proxy allow this host and port?) timed out
+```
+
 代理需要放通 `*.weixin.qq.com:80` 和 CDN 的 `:443`（CDN 是按 IP 连的，所以代理要允许 IP 目标）。
 本地用一个最简 SOCKS5 服务验证过：会话创建时能看到 `CONNECT long.weixin.qq.com 80`、
 `CONNECT short.weixin.qq.com 80`，并正常拿到二维码。

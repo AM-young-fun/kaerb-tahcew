@@ -104,10 +104,29 @@ pub async fn connect(host: &str, port: u16) -> Result<TcpStream> {
     }
 }
 
+/// Every stage gets its own deadline and its own message, so "via proxy timed
+/// out" can be told apart from "the proxy dropped us".
+async fn stage<T, F>(what: &str, seconds: u64, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    match tokio::time::timeout(std::time::Duration::from_secs(seconds), future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => {
+            let detail = e.to_string();
+            Err(anyhow::Error::from(e).context(format!("{what}: {detail}")))
+        }
+        Err(_) => bail!("{what} timed out after {seconds}s"),
+    }
+}
+
 async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
-        .await
-        .with_context(|| format!("connect to proxy {}:{}", proxy.host, proxy.port))?;
+    let mut stream = stage(
+        &format!("connect to proxy {}:{} (is the proxy up, and is this host's IP allow-listed?)", proxy.host, proxy.port),
+        10,
+        TcpStream::connect((proxy.host.as_str(), proxy.port)),
+    )
+    .await?;
     stream.set_nodelay(true).ok();
 
     // Greeting: offer "no auth" and, when credentials exist, "username/password".
@@ -118,10 +137,10 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
     };
     let mut greeting = vec![0x05, methods.len() as u8];
     greeting.extend_from_slice(methods);
-    stream.write_all(&greeting).await?;
+    stage("proxy greeting", 10, stream.write_all(&greeting)).await?;
 
     let mut reply = [0u8; 2];
-    stream.read_exact(&mut reply).await?;
+    stage("proxy greeting reply", 10, stream.read_exact(&mut reply)).await?;
     ensure!(reply[0] == 0x05, "proxy is not SOCKS5");
     match reply[1] {
         0x00 => {}
@@ -135,9 +154,9 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
             auth.extend_from_slice(user.as_bytes());
             auth.push(pass.len() as u8);
             auth.extend_from_slice(pass.as_bytes());
-            stream.write_all(&auth).await?;
+            stage("proxy auth", 10, stream.write_all(&auth)).await?;
             let mut answer = [0u8; 2];
-            stream.read_exact(&mut answer).await?;
+            stage("proxy auth reply", 10, stream.read_exact(&mut answer)).await?;
             ensure!(answer[1] == 0x00, "proxy rejected the credentials");
         }
         0xff => bail!("proxy accepts none of the offered auth methods"),
@@ -150,10 +169,15 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
     let mut request = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
     request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&port.to_be_bytes());
-    stream.write_all(&request).await?;
+    stage("proxy CONNECT", 10, stream.write_all(&request)).await?;
 
     let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await?;
+    stage(
+        &format!("proxy CONNECT reply for {host}:{port} (does the proxy allow this host and port?)"),
+        15,
+        stream.read_exact(&mut head),
+    )
+    .await?;
     ensure!(head[0] == 0x05, "proxy answered a malformed CONNECT");
     ensure!(head[1] == 0x00, "proxy refused CONNECT (code {})", head[1]);
     let skip = match head[3] {
@@ -167,7 +191,7 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
         other => bail!("proxy used an unknown address type {other}"),
     };
     let mut tail = vec![0u8; skip + 2];
-    stream.read_exact(&mut tail).await?;
+    stage("proxy CONNECT tail", 10, stream.read_exact(&mut tail)).await?;
     Ok(stream)
 }
 
