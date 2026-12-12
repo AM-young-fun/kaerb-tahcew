@@ -30,6 +30,7 @@ const QR_POLL: Duration = Duration::from_secs(2);
 
 pub struct Account {
     pub id: String,
+    pub device_name: String,
     pub client: Client,
     pub events: broadcast::Sender<Value>,
     pub shutdown: Arc<AtomicBool>,
@@ -183,6 +184,7 @@ impl Service {
 
         let account = Arc::new(Account {
             id: id.clone(),
+            device_name: self.computer_name(),
             client: Client::new(Duration::from_secs(30)),
             events: broadcast::channel(512).0,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -241,9 +243,16 @@ impl Service {
             .db
             .account(id)?
             .ok_or_else(|| anyhow!("session {id} is not bound yet"))?;
+        let mut state = state;
+        if let Ok(Some(cookie)) = self.db.cookie(id) {
+            if !cookie.is_empty() {
+                state.cookie = cookie;
+            }
+        }
         let client = Client::with_account(state, Duration::from_secs(30))?;
         let account = Arc::new(Account {
             id: id.to_string(),
+            device_name: self.computer_name(),
             client,
             events: broadcast::channel(512).0,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -276,6 +285,7 @@ impl Service {
             };
             let account = Arc::new(Account {
                 id: id.clone(),
+                device_name: self.computer_name(),
                 client: Client::new(Duration::from_secs(30)),
                 events: broadcast::channel(512).0,
                 shutdown: Arc::new(AtomicBool::new(false)),
@@ -573,10 +583,25 @@ impl Service {
                     interval = Duration::from_secs(if count > 0 { 5 } else { 8 });
                 }
                 Err(e) => {
+                    let text = format!("{e:#}");
                     eprintln!(
-                        "{}: sync failed: {e:#}",
+                        "{}: sync failed: {text}",
                         &account.id[..8.min(account.id.len())]
                     );
+                    // A stale cookie shows up as a transport-level parse error;
+                    // secautoauth renews without a scan, so try that once.
+                    if text.contains("shortlink") || text.contains("-13") {
+                        match account.client.renew(&account.device_name).await {
+                            Ok(fresh) => {
+                                eprintln!("renewed the session without a scan");
+                                let _ = self.db.save_account(&account.id, &fresh, now());
+                                let _ = self.db.save_cookie(&account.id, &fresh.cookie);
+                                interval = Duration::from_secs(2);
+                                continue;
+                            }
+                            Err(err) => eprintln!("renew failed: {err:#}"),
+                        }
+                    }
                     interval = Duration::from_secs(20);
                 }
             }
@@ -599,6 +624,9 @@ impl Service {
             .collect();
         let inserted = self.db.insert_messages(&account.id, &stored)?;
         self.db.save_cursor(&account.id, &next)?;
+        if let Some(state) = account.client.account() {
+            let _ = self.db.save_cookie(&account.id, &state.cookie);
+        }
         for message in &stored {
             let event = message_event(&account.id, &own, message);
             let _ = account.events.send(event.clone());

@@ -65,7 +65,8 @@ impl Db {
                 uin           INTEGER,
                 cursor        BLOB,
                 attempt_json  TEXT,
-                last_error    TEXT
+                last_error    TEXT,
+                cookie        BLOB
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,6 +94,7 @@ impl Db {
         // Older databases predate attempt_json; adding it twice is harmless.
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN attempt_json TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN last_error TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN cookie BLOB", []);
         Ok(())
     }
 
@@ -331,6 +333,29 @@ impl Db {
             .optional()?
             .flatten();
         Ok(blob.unwrap_or_default())
+    }
+
+    /// The cookie is a live session token: the service rotates it on replies,
+    /// so it has to be written back or the next process starts with a stale one.
+    pub fn save_cookie(&self, id: &str, cookie: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET cookie = ?2 WHERE id = ?1",
+            params![id, cookie],
+        )?;
+        Ok(())
+    }
+
+    pub fn cookie(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT cookie FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn save_cursor(&self, id: &str, cursor: &[u8]) -> Result<()> {
