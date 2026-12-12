@@ -353,6 +353,15 @@ impl Service {
                             let _ = self.db.clear_attempt(&account.id);
                             self.finish(&account, "bound").await?;
                             self.spawn_sync(account.clone());
+                            // Warm the address book so display names resolve
+                            // right away (and name-addressed sends work).
+                            let service = self.clone();
+                            let id = account.id.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = service.refresh_contacts(&id).await {
+                                    eprintln!("contacts refresh after bind failed: {e:#}");
+                                }
+                            });
                             return Ok(());
                         }
                         Err(e) => {

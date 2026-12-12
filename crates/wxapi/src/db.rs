@@ -521,17 +521,32 @@ impl Db {
         if target.starts_with("wxid_") || target.ends_with("@chatroom") {
             return Ok(Some(target.to_string()));
         }
-        let conn = self.conn.lock().unwrap();
-        let found: Option<String> = conn
-            .query_row(
-                "SELECT username FROM contacts
-                 WHERE session_id = ?1 AND (remark = ?2 OR nickname = ?2 OR username = ?2)
-                 ORDER BY (remark = ?2) DESC LIMIT 1",
-                params![id, target],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found)
+        {
+            let conn = self.conn.lock().unwrap();
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT username FROM contacts
+                     WHERE session_id = ?1 AND (remark = ?2 OR nickname = ?2 OR username = ?2)
+                     ORDER BY (remark = ?2) DESC LIMIT 1",
+                    params![id, target],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        // Nothing in the address book. A bare legacy id ("gbyandgirls") has no
+        // prefix to recognise it by, but the bridge echoes back the peer ids it
+        // received, and those are exact - so an identity-looking string is kept
+        // rather than rejected. Display names (CJK, spaces) still 404.
+        let looks_like_id = target.len() >= 3
+            && target.len() <= 64
+            && target
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '.'))
+            && !target.chars().all(|c| c.is_ascii_digit());
+        Ok(looks_like_id.then(|| target.to_string()))
     }
 
     pub fn delete_session(&self, id: &str) -> Result<()> {
