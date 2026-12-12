@@ -30,8 +30,25 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The native client version word of WeChat 4.1.13.26 (`-227271398` as i32).
-pub const CLIENT_VERSION: i32 = -227271398;
+/// The native client version word. This is the Windows 4.2.1.11 build
+/// (`-229367541`), read off the installed client's own
+/// `net/host/cgi-mapping_-229367541.xml`; the older Linux 4.1.13.26 word
+/// (`-227271398`) is refused by the service with `-100 你的版本过低，请升级`.
+/// Override with `WXAPI_CLIENT_VERSION` when a newer word is needed.
+pub const CLIENT_VERSION: i32 = -229367541;
+
+static CLIENT_VERSION_OVERRIDE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+/// Present another version word; the value is baked into a fresh login.
+pub fn set_default_client_version(version: i32) -> Result<()> {
+    ensure!(version < 0, "client version must be negative, got {version}");
+    let _ = CLIENT_VERSION_OVERRIDE.set(version);
+    Ok(())
+}
+
+pub fn default_client_version() -> i32 {
+    *CLIENT_VERSION_OVERRIDE.get().unwrap_or(&CLIENT_VERSION)
+}
 /// The profile the client advertises: a Linux desktop build.
 // Report a Windows profile: the server should see an ordinary Windows PC, not the
 // Linux build this crate is modelled on.
@@ -77,7 +94,7 @@ impl DeviceProfile {
         let profile = Self {
             device_id: id,
             device_type: default_device_type(),
-            client_version: CLIENT_VERSION,
+            client_version: default_client_version(),
         };
         profile.validate()?;
         Ok(profile)
@@ -89,7 +106,7 @@ impl DeviceProfile {
                 && !self.device_type.is_empty()
                 && self.device_type.len() <= 1024
                 && !self.device_type.contains('\0')
-                && self.client_version == CLIENT_VERSION,
+                && self.client_version == default_client_version(),
             "invalid native device profile"
         );
         Ok(())

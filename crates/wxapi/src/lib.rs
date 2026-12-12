@@ -48,6 +48,21 @@ pub mod db;
 /// Apply `WXAPI_PROXY` / `ALL_PROXY` to every outbound connection this process
 /// makes (the WeChat hosts, the CDN, and the HTTP clients). A SOCKS5 proxy is
 /// the usual way to give a datacenter deployment a residential egress.
+/// `WXAPI_CLIENT_VERSION` overrides the version word the client advertises.
+pub fn init_client_version_from_env() -> anyhow::Result<()> {
+    if let Ok(raw) = std::env::var("WXAPI_CLIENT_VERSION") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            let version: i32 = raw
+                .parse()
+                .with_context(|| format!("WXAPI_CLIENT_VERSION={raw:?} is not an i32"))?;
+            wxproto::client::set_default_client_version(version)?;
+            println!("client version word: {version}");
+        }
+    }
+    Ok(())
+}
+
 pub fn init_proxy_from_env() -> anyhow::Result<()> {
     let url = std::env::var("WXAPI_PROXY")
         .ok()
@@ -1584,6 +1599,7 @@ fn enable_utf8_console() {
 #[tokio::main]
 pub async fn main() -> Result<()> {
     enable_utf8_console();
+    init_client_version_from_env()?;
     init_proxy_from_env()?;
     // Rust block-buffers stdout when it is not a terminal, so a redirected log
     // lags behind by whole buffers - which makes a scripted run read stale lines.
