@@ -40,7 +40,7 @@ axum = { version = "0.8", features = ["macros"] }
 
 # downloading a media URL (pure-Rust TLS: no OpenSSL, keeps the "no C deps"
 # property of the crypto stack)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 

@@ -104,10 +104,15 @@ impl Service {
             webhook,
             mochi,
             mochi_last: Arc::new(Mutex::new(None)),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_default(),
+            http: {
+                let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+                if let Some(url) = crate::proxy_url() {
+                    if let Ok(proxy) = reqwest::Proxy::all(&url) {
+                        builder = builder.proxy(proxy);
+                    }
+                }
+                builder.build().unwrap_or_default()
+            },
             accounts: Arc::new(Mutex::new(HashMap::new())),
         }
     }

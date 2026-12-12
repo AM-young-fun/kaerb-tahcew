@@ -48,6 +48,7 @@ struct Ctx {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    wxapi::init_proxy_from_env()?;
     let api_key = std::env::var("WXAPI_API_KEY").unwrap_or_default();
     let bind = std::env::var("WXAPI_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     // Railway (and most PaaS) inject PORT and expect the app to use it.

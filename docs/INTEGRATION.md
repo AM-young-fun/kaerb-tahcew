@@ -53,6 +53,7 @@ docker run -d --name wxapid \
 | `WXAPI_DEVICE_NAME` | 随机 `<Name>'s MacBookPro` | 手机上显示的设备名，整串原样上报，不再拼会话后缀 |
 | `WXAPI_DEVICE_TYPE` | Linux profile | 上报的“设备类型”，改动只影响下一次登录 |
 | `WXAPI_PUBLIC_URL` | 空 | 拼 `qr_url` 用，返回给调用方的绝对地址 |
+| `WXAPI_PROXY` | 空 | 出口代理 `socks5://[user:pass@]host:port`（不设则读 `ALL_PROXY`）。微信登录、CDN 上传、下载、回调全部走它 |
 | `WXAPI_MAX_SESSIONS` | `32` | 同时处于 `pending` 的登录会话上限 |
 | `WXAPI_WEBHOOK_URL` | 空 | 新消息回调地址（不设就不回调），body 见 [WEBHOOK.md](WEBHOOK.md) |
 | `WXAPI_WEBHOOK_SECRET` | 空 | 设置后回调带 `x-wxapi-signature`（HMAC-SHA256） |
@@ -250,6 +251,24 @@ data: {"type":"message","peer":"wxid_abc","from":"wxid_abc","outgoing":false,
 所有错误体：`{"error":"能看懂的说明"}`。
 
 ---
+
+## 4.1 出口代理（数据中心 IP 被风控时）
+
+扫码之后如果会话很快变 `expired`，`last_error` 里写着 `credential exchange failed: …`，
+通常是微信不接受这台机器的出口 IP（PaaS 的数据中心 IP 很常见）。给进程配一个
+SOCKS5 出口即可，协议本身不用改：
+
+```bash
+WXAPI_PROXY=socks5://user:pass@proxy.example.com:1080
+# 或者 socks5h://… / 裸 host:port；也认 ALL_PROXY
+```
+
+生效范围：MMTLS 长/短连接、CDN 媒体上传、URL 下载、webhook 与 Mochi 回调。
+启动日志会打印 `egress via SOCKS5 host:port (auth: yes/no)`。
+
+代理需要放通 `*.weixin.qq.com:80` 和 CDN 的 `:443`（CDN 是按 IP 连的，所以代理要允许 IP 目标）。
+本地用一个最简 SOCKS5 服务验证过：会话创建时能看到 `CONNECT long.weixin.qq.com 80`、
+`CONNECT short.weixin.qq.com 80`，并正常拿到二维码。
 
 ## 5. 排查
 

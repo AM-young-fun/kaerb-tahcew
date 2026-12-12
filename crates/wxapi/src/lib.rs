@@ -44,6 +44,33 @@ use wxproto::media::{self, StoredChat, StoredContact, StoredMessage};
 use wxproto::{qr, AccountStore};
 
 pub mod db;
+
+/// Apply `WXAPI_PROXY` / `ALL_PROXY` to every outbound connection this process
+/// makes (the WeChat hosts, the CDN, and the HTTP clients). A SOCKS5 proxy is
+/// the usual way to give a datacenter deployment a residential egress.
+pub fn init_proxy_from_env() -> anyhow::Result<()> {
+    let url = std::env::var("WXAPI_PROXY")
+        .ok()
+        .or_else(|| std::env::var("ALL_PROXY").ok())
+        .or_else(|| std::env::var("all_proxy").ok());
+    wxproto::proxy::configure(url.as_deref())?;
+    if let Some(proxy) = wxproto::proxy::configured() {
+        println!(
+            "egress via SOCKS5 {}:{} (auth: {})",
+            proxy.host,
+            proxy.port,
+            if proxy.user.is_some() { "yes" } else { "no" }
+        );
+    }
+    Ok(())
+}
+
+/// The proxy URL for the HTTP clients, if one is configured.
+pub fn proxy_url() -> Option<String> {
+    std::env::var("WXAPI_PROXY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
 pub mod fetch;
 pub mod tenant;
 
@@ -1557,6 +1584,7 @@ fn enable_utf8_console() {
 #[tokio::main]
 pub async fn main() -> Result<()> {
     enable_utf8_console();
+    init_proxy_from_env()?;
     // Rust block-buffers stdout when it is not a terminal, so a redirected log
     // lags behind by whole buffers - which makes a scripted run read stale lines.
     // A cheap flusher keeps it live.

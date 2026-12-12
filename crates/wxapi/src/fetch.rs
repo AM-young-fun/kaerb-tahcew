@@ -27,12 +27,14 @@ pub async fn download(url: &str, dir: &Path, max_bytes: u64) -> Result<Downloade
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
 
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("wxapi/0.1 (+native protocol client)")
-        .build()
-        .context("build the download client")?;
+        .user_agent("wxapi/0.1 (+native protocol client)");
+    if let Some(url) = crate::proxy_url() {
+        builder = builder.proxy(reqwest::Proxy::all(&url).context("proxy url")?);
+    }
+    let client = builder.build().context("build the download client")?;
 
     let mut response = client.get(url).send().await.context("request failed")?;
     let status = response.status();

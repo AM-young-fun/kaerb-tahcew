@@ -252,9 +252,12 @@ async fn cdn_post_once(
 ) -> Result<Fields> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((ip, 443)))
-        .await
-        .map_err(|_| anyhow::anyhow!("connect to CDN {ip} timed out"))??;
+    let mut stream = tokio::time::timeout(
+        timeout,
+        crate::proxy::connect(&ip.to_string(), 443),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect to CDN {ip} timed out"))??;
     stream.set_nodelay(true).ok();
     let head = format!(
         "POST {path} HTTP/1.1\r\n\

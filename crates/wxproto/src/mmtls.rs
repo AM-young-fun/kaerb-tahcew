@@ -418,6 +418,13 @@ async fn read_record(
 /// from every network, and `TcpStream::connect` gives up on the first failure,
 /// so walk them with a slice of the total timeout each.
 async fn connect_host(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    if crate::proxy::enabled() {
+        // One attempt: the proxy resolves the name, so there is no address list
+        // to walk here.
+        return tokio::time::timeout(timeout, crate::proxy::connect(host, port))
+            .await
+            .map_err(|_| anyhow::anyhow!("connect to {host}:{port} via proxy timed out"))?;
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last = None;
     let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))

@@ -45,6 +45,7 @@
 pub mod business;
 pub mod client;
 pub mod crypto;
+pub mod proxy;
 pub mod media;
 pub mod mmtls;
 pub mod notice;
