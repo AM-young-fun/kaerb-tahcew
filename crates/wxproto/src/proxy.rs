@@ -106,6 +106,37 @@ pub async fn connect(host: &str, port: u16) -> Result<TcpStream> {
     }
 }
 
+/// Resolve the proxy ourselves and try IPv4 first with a short deadline each:
+/// a container without an IPv6 route would otherwise sit on the AAAA address
+/// until the whole stage times out, which reads as "the proxy is down".
+async fn open_proxy(proxy: &Socks5) -> Result<TcpStream> {
+    let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((proxy.host.as_str(), proxy.port))
+        .await
+        .with_context(|| format!("resolve proxy {}:{}", proxy.host, proxy.port))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("proxy {}:{} resolved to no address", proxy.host, proxy.port);
+    }
+    addrs.sort_by_key(|addr| (addr.is_ipv6(), addr.to_string()));
+    addrs.dedup();
+    let mut last = None;
+    for addr in addrs {
+        match stage(
+            &format!(
+                "connect to proxy {addr} (is the proxy up, and is this host's IP allow-listed?)"
+            ),
+            5,
+            TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no proxy address to try")))
+}
+
 /// Every stage gets its own deadline and its own message, so "via proxy timed
 /// out" can be told apart from "the proxy dropped us".
 async fn stage<T, F>(what: &str, seconds: u64, future: F) -> Result<T>
@@ -123,12 +154,7 @@ where
 }
 
 async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream> {
-    let mut stream = stage(
-        &format!("connect to proxy {}:{} (is the proxy up, and is this host's IP allow-listed?)", proxy.host, proxy.port),
-        10,
-        TcpStream::connect((proxy.host.as_str(), proxy.port)),
-    )
-    .await?;
+    let mut stream = open_proxy(proxy).await?;
     stream.set_nodelay(true).ok();
 
     // Greeting: offer "no auth" and, when credentials exist, "username/password".
