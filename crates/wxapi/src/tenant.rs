@@ -37,6 +37,14 @@ pub struct Account {
     pub phase: Arc<Mutex<&'static str>>,
 }
 
+/// The result of the most recent forward, shown by `GET /v1/mochi`.
+#[derive(Clone)]
+pub struct MochiReport {
+    pub at: i64,
+    pub message_id: String,
+    pub outcome: String,
+}
+
 /// A Mochi custom-channel bridge: Mochi signs requests to us, we sign messages
 /// back to its callback. See docs/MOCHI.md.
 #[derive(Clone)]
@@ -69,6 +77,8 @@ pub struct Service {
     max_sessions: usize,
     webhook: Option<Webhook>,
     mochi: Option<Mochi>,
+    /// What the last Mochi callback attempt did, for `GET /v1/mochi`.
+    mochi_last: Arc<Mutex<Option<MochiReport>>>,
     http: reqwest::Client,
     accounts: Arc<Mutex<HashMap<String, Arc<Account>>>>,
 }
@@ -93,6 +103,7 @@ impl Service {
             max_sessions: max_sessions.max(1),
             webhook,
             mochi,
+            mochi_last: Arc::new(Mutex::new(None)),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -103,6 +114,10 @@ impl Service {
 
     pub fn mochi(&self) -> Option<&Mochi> {
         self.mochi.as_ref()
+    }
+
+    pub fn mochi_last(&self) -> Option<MochiReport> {
+        self.mochi_last.lock().unwrap().clone()
     }
 
     /// The session replies go out from: the pinned one, else the newest bound.
@@ -534,6 +549,7 @@ impl Service {
         let db = self.db.clone();
         let session = session.to_string();
         let message = message.clone();
+        let report = self.mochi_last.clone();
         tokio::spawn(async move {
             let contacts = db.contacts(&session).unwrap_or_default();
             let name_of = |who: &str| {
@@ -562,7 +578,8 @@ impl Service {
             let raw = body.to_string();
             let ts = now_millis();
             let signature = mochi_sign(&mochi.secret, &ts, &raw);
-            match client
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let outcome = match client
                 .post(&callback)
                 .header("content-type", "application/json")
                 .header("x-mochi-timestamp", ts)
@@ -571,10 +588,18 @@ impl Service {
                 .send()
                 .await
             {
-                Ok(response) if response.status().is_success() => {}
-                Ok(response) => eprintln!("mochi callback answered HTTP {}", response.status()),
-                Err(e) => eprintln!("mochi callback failed: {e:#}"),
-            }
+                Ok(response) => format!("HTTP {}", response.status()),
+                Err(e) => format!("error: {e:#}"),
+            };
+            println!(
+                "mochi -> {} for {} (peer {}, at {}): {}",
+                callback, id, message.peer, message.at, outcome
+            );
+            *report.lock().unwrap() = Some(MochiReport {
+                at: now(),
+                message_id: id,
+                outcome,
+            });
         });
     }
 

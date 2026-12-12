@@ -188,6 +188,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/sessions/{id}/contacts", get(contacts))
         .route("/v1/sessions/{id}/messages", get(messages))
         .route("/v1/sessions/{id}/sync", post(sync_now))
+        .route("/v1/mochi", get(mochi_diag))
         .route("/v1/sessions/{id}/send/text", post(send_text))
         .route("/v1/sessions/{id}/send/image", post(send_image))
         .route("/v1/sessions/{id}/send/video", post(send_video))
@@ -926,5 +927,49 @@ async fn public_status(
         "login_link": row.login_link,
         "device_name": row.device_name,
         "qr_url": format!("/v1/sessions/{}/qr.png", row.id),
+    })))
+}
+
+/// `GET /v1/mochi` (API key): is the bridge on, where does it post, and what did
+/// the last forward do? This answers "why did @mochi not reply" without logs.
+async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    let enabled = ctx.mochi.is_some();
+    let callback = ctx
+        .mochi
+        .as_ref()
+        .and_then(|m| m.callback.clone())
+        .map(|url| {
+            // Keep the bot id but hide everything else.
+            url.split("//")
+                .nth(1)
+                .map(|rest| format!("https://{rest}"))
+                .unwrap_or(url)
+        });
+    let pinned = ctx.mochi.as_ref().and_then(|m| m.session.clone());
+    let resolved = ctx.service.mochi_session_id().ok().flatten();
+    let bound = ctx.service.db().latest_bound_session().ok().flatten();
+    let last = ctx.service.mochi_last().map(|r| {
+        json!({
+            "at": r.at,
+            "message_id": r.message_id,
+            "outcome": r.outcome,
+        })
+    });
+    Ok(Json(json!({
+        "enabled": enabled,
+        "callback": callback,
+        "pinned_session": pinned,
+        "session_in_use": resolved,
+        "latest_bound_session": bound,
+        "last_forward": last,
+        "hint": if !enabled {
+            "WXAPI_MOCHI_SECRET missing or shorter than 16 characters"
+        } else if callback.is_none() {
+            "WXAPI_MOCHI_CALLBACK is empty: incoming messages are not sent to Mochi"
+        } else if resolved.is_none() {
+            "no bound session yet: open / and scan"
+        } else {
+            "ok"
+        },
     })))
 }

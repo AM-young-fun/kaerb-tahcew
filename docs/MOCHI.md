@@ -48,7 +48,26 @@ bridge，所以那四个输入框可以直接填它的地址。
 
 验签失败、时间戳偏差超过 5 分钟都返回 `401`；body 用**原始字节**校验，不要先解析再序列化。
 
-## 四、自测
+## 四、出问题先看 `GET /v1/mochi`
+
+带上 API key 调一下，它会直接说清楚卡在哪：
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" https://<你的服务>/v1/mochi | python3 -m json.tool
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `enabled` | secret 够长、bridge 已启用 |
+| `callback` | Mochi 回调地址（空 = 微信消息根本不会发过去） |
+| `session_in_use` | 回复将从哪个会话发出 |
+| `last_forward` | 最近一次转发的结果，如 `HTTP 202` / `HTTP 401` / `error: …` |
+| `hint` | 直接给出下一步该做什么 |
+
+注意：**从被绑定的那个账号自己发出的消息属于 outgoing，设计上不会转发**（否则 bot 会回自己）。
+测试时要用另一个微信号发消息。
+
+## 五、自测
 
 ```bash
 SECRET=…; TS=$(date +%s)000; BODY='{"type":"ping"}'
