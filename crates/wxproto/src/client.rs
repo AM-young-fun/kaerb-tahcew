@@ -396,6 +396,10 @@ impl Client {
     pub fn with_account(state: AccountState, timeout: Duration) -> Result<Self> {
         state.validate()?;
         let client = Self::new(timeout);
+        // The account was issued by a specific IDC; a client that keeps the
+        // default hosts talks to the wrong one and every business call comes
+        // back as an unparsable short-link reply.
+        client.set_hosts(&state.long_host, &state.short_host)?;
         *client.inner.account.lock().unwrap() = Some(state);
         Ok(client)
     }
