@@ -64,7 +64,8 @@ impl Db {
                 own_username  TEXT,
                 uin           INTEGER,
                 cursor        BLOB,
-                attempt_json  TEXT
+                attempt_json  TEXT,
+                last_error    TEXT
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,6 +92,7 @@ impl Db {
         )?;
         // Older databases predate attempt_json; adding it twice is harmless.
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN attempt_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN last_error TEXT", []);
         Ok(())
     }
 
@@ -165,6 +167,27 @@ impl Db {
             params![id],
         )?;
         Ok(())
+    }
+
+    pub fn set_error(&self, id: &str, message: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET last_error = ?2 WHERE id = ?1",
+            params![id, message],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_error(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT last_error FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn set_status(&self, id: &str, status: &str, now: i64) -> Result<()> {

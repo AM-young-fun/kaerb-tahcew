@@ -316,7 +316,9 @@ impl Service {
                             return Ok(());
                         }
                         Err(e) => {
-                            eprintln!("credential exchange failed: {e:#}");
+                            let reason = format!("credential exchange failed: {e:#}");
+                            eprintln!("{reason}");
+                            let _ = self.db.set_error(&account.id, &reason);
                             self.finish(&account, "expired").await?;
                             return Ok(());
                         }

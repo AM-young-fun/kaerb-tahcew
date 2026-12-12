@@ -351,6 +351,7 @@ async fn session_status(
         "uin": row.uin,
         "created_at": row.created_at,
         "device_name": row.device_name,
+        "last_error": ctx.service.db().last_error(&row.id).ok().flatten(),
     })))
 }
 
