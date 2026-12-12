@@ -812,46 +812,89 @@ const LANDING: &str = r##"<!doctype html>
 <style>
   :root { color-scheme: dark; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-         background:#0f1115; color:#e6e8ee; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-  .card { position:relative; width:min(420px,92vw); background:#171a21; border:1px solid #262b36; border-radius:16px; padding:28px; }
+         background:#0f1115; color:#e6e8ee; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; padding:24px; box-sizing:border-box; }
+  .wrap { width:min(460px,94vw); }
+  .card { position:relative; background:#171a21; border:1px solid #262b36; border-radius:16px; padding:28px; }
   .ver { position:absolute; top:12px; right:14px; font-size:12px; color:#6b7385; letter-spacing:.03em; }
   h1 { margin:0 0 6px; font-size:20px; }
+  h2 { margin:22px 0 8px; font-size:14px; color:#9aa3b2; font-weight:500; }
   p  { margin:0 0 18px; color:#9aa3b2; font-size:14px; }
   button { width:100%; padding:12px 16px; border:0; border-radius:10px; background:#6d5dfc; color:#fff;
            font-size:15px; font-weight:600; cursor:pointer; }
-  button.secondary { background:#262b36; font-weight:500; }
+  button.secondary { background:#262b36; font-weight:500; }}
   button:disabled { opacity:.5; cursor:default; }
   #qr { display:none; }
   #qr img { width:100%; border-radius:12px; background:#fff; padding:12px; box-sizing:border-box; }
   .row { display:flex; gap:10px; margin-top:14px; }
-  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:13px; background:#262b36; color:#9aa3b2; }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; background:#262b36; color:#9aa3b2; }
   .badge.ok { background:#12351f; color:#5ddc9a; }
   .badge.warn { background:#3a2a12; color:#f0b95c; }
   code { display:block; word-break:break-all; background:#0f1115; border:1px solid #262b36; border-radius:8px;
          padding:10px; font-size:13px; color:#9fd0ff; margin-top:8px; }
+  .list { margin-top:10px; display:flex; flex-direction:column; gap:8px; }
+  .item { display:flex; align-items:center; gap:10px; background:#171a21; border:1px solid #262b36;
+          border-radius:10px; padding:10px 12px; font-size:13px; }}
+  .item .id { flex:1; font-family:ui-monospace,monospace; color:#9fd0ff; word-break:break-all; }}
+  .item button { width:auto; padding:6px 10px; font-size:12px; background:#262b36; }}
+  .muted { color:#6b7385; font-size:12px; }}
 </style></head><body>
-<div class="card">
-  <span class="ver">__VERSION__</span>
-  <h1>绑定微信</h1>
-  <p>用微信扫下面的二维码，手机上点确认。绑定信息保存在服务端的数据库里，只需扫一次。</p>
-  <button id="start">开始绑定</button>
-  <div id="qr">
-    <img id="qrimg" alt="二维码">
-    <div class="row"><span class="badge" id="state">等待扫码</span></div>
-    <p id="hint" style="margin-top:14px">二维码几分钟就过期，过期后点下面重新生成。</p>
-    <button id="again" class="secondary">重新生成二维码</button>
+<div class="wrap">
+  <div class="card">
+    <span class="ver">__VERSION__</span>
+    <h1>绑定微信</h1>
+    <p>用微信扫下面的二维码，手机上点确认。绑定信息保存在服务端数据库里，只需扫一次。</p>
+    <button id="start">开始绑定</button>
+    <div id="qr">
+      <img id="qrimg" alt="二维码">
+      <div class="row"><span class="badge" id="state">等待扫码</span></div>
+      <p id="hint" style="margin-top:14px">二维码几分钟就过期，过期后点下面重新生成。</p>
+      <button id="again" class="secondary">重新生成二维码</button>
+    </div>
   </div>
-  <div id="done" style="display:none">
-    <span class="badge ok">绑定成功</span>
-    <p style="margin-top:14px">这个会话已经保存，之后所有接口用它：</p>
-    <code id="sid"></code>
-    <button id="copy" class="secondary" style="margin-top:12px">复制会话 id</button>
-  </div>
+
+  <h2>这台浏览器创建的会话</h2>
+  <div class="list" id="list"><div class="muted">还没有。</div></div>
+  <div class="muted" style="margin-top:8px">列表只存在本机浏览器里；会话 id 本身就是凭证，别外传。</div>
 </div>
+
 <script>
+const KEY = 'wxapi.sessions';
 let sid = null, timer = null;
 const $ = (id) => document.getElementById(id);
+const store = {
+  all() { try { return JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { return []; } },
+  save(list) { localStorage.setItem(KEY, JSON.stringify(list.slice(0, 20))); },
+  add(id) { const list = this.all().filter(x => x.id !== id); list.unshift({ id, at: Date.now() }); this.save(list); },
+};
 function setState(text, cls) { const el = $('state'); el.textContent = text; el.className = 'badge ' + (cls || ''); }
+
+function badge(status) {
+  const cls = status === 'bound' ? 'ok' : (status === 'pending' || status === 'scanned') ? 'warn' : '';
+  return '<span class="badge ' + cls + '">' + status + '</span>';
+}
+
+async function renderList() {
+  const list = store.all();
+  if (!list.length) { $('list').innerHTML = '<div class="muted">还没有。</div>'; return; }
+  const rows = await Promise.all(list.map(async (entry) => {
+    try {
+      const r = await fetch('/public/session/' + entry.id);
+      if (!r.ok) return { id: entry.id, status: 'unknown', own: null };
+      const d = await r.json();
+      return { id: entry.id, status: d.status, own: d.own_username };
+    } catch (e) { return { id: entry.id, status: 'offline', own: null }; }
+  }));
+  $('list').innerHTML = rows.map((row) =>
+    '<div class="item">' + badge(row.status) +
+    '<span class="id">' + row.id + (row.own ? '<br><span class="muted">' + row.own + '</span>' : '') + '</span>' +
+    '<button data-copy="' + row.id + '">复制</button></div>').join('');
+  document.querySelectorAll('[data-copy]').forEach((b) => {
+    b.onclick = async () => {
+      try { await navigator.clipboard.writeText(b.dataset.copy); b.textContent = '已复制'; }
+      catch (e) { prompt('复制这个会话 id', b.dataset.copy); }
+    };
+  });
+}
 
 async function start() {
   $('start').disabled = true;
@@ -860,10 +903,11 @@ async function start() {
     const d = await r.json();
     if (!d.session_id) throw new Error(d.error || 'create failed');
     sid = d.session_id;
+    store.add(sid);
+    renderList();
     $('qrimg').src = '/v1/sessions/' + sid + '/qr.png?t=' + Date.now();
     $('start').style.display = 'none';
     $('qr').style.display = 'block';
-    $('done').style.display = 'none';
     setState('等待扫码');
     poll();
   } catch (e) {
@@ -880,8 +924,13 @@ async function poll() {
     const d = await r.json();
     if (d.bound) {
       $('qr').style.display = 'none';
-      $('done').style.display = 'block';
-      $('sid').textContent = d.session_id;
+      $('start').style.display = 'block';
+      $('start').textContent = '再绑一个';
+      setState('绑定成功', 'ok');
+      renderList();
+      // The popup the user asked for: the id is what every later call needs.
+      alert('绑定成功！\n\nsession_id:\n' + d.session_id + '\n\n已复制到剪贴板。');
+      try { await navigator.clipboard.writeText(d.session_id); } catch (e) {}
       return;
     }
     if (d.status === 'scanned') setState('已扫码，请在手机上点确认', 'warn');
@@ -896,10 +945,7 @@ async function poll() {
 
 $('start').onclick = start;
 $('again').onclick = start;
-$('copy').onclick = async () => {
-  try { await navigator.clipboard.writeText($('sid').textContent); $('copy').textContent = '已复制'; }
-  catch (e) { $('copy').textContent = '请手动复制'; }
-};
+renderList();
 </script></body></html>"##;
 
 /// `WXAPI_VERSION` > `/version.txt` (baked into the image) > the crate version.
