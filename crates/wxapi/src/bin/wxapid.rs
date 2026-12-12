@@ -144,6 +144,11 @@ async fn main() -> anyhow::Result<()> {
         println!("webhook: {}", hook.url);
     }
     let resumed = service.resume()?;
+    match service.resume_logins() {
+        Ok(0) => {}
+        Ok(n) => println!("resumed {n} login(s) that were waiting for a scan"),
+        Err(e) => eprintln!("cannot resume pending logins: {e:#}"),
+    }
     if resumed > 0 {
         println!("resumed {resumed} bound session(s) from {}", db_path.display());
     }

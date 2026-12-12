@@ -63,7 +63,8 @@ impl Db {
                 account_json  TEXT,
                 own_username  TEXT,
                 uin           INTEGER,
-                cursor        BLOB
+                cursor        BLOB,
+                attempt_json  TEXT
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,7 +89,53 @@ impl Db {
             );
             "#,
         )?;
+        // Older databases predate attempt_json; adding it twice is harmless.
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN attempt_json TEXT", []);
         Ok(())
+    }
+
+    pub fn save_attempt(&self, id: &str, json: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET attempt_json = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn attempt_json(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT attempt_json FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn clear_attempt(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET attempt_json = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Sessions that were mid-login: a restart should keep polling them rather
+    /// than throwing the scan away.
+    pub fn resumable_logins(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT id, attempt_json FROM sessions
+             WHERE attempt_json IS NOT NULL AND status IN ('pending', 'scanned')",
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn create_session(&self, id: &str, device_name: &str, now: i64) -> Result<()> {

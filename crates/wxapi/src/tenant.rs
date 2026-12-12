@@ -227,6 +227,43 @@ impl Service {
         Ok(account)
     }
 
+    /// Restart recovery for logins that were still waiting for the phone:
+    /// respawn the poll loop around the stored challenge.
+    pub fn resume_logins(&self) -> Result<usize> {
+        let mut resumed = 0usize;
+        for (id, json) in self.db.resumable_logins()? {
+            let Ok(pending) = serde_json::from_str::<wxproto::client::PendingQr>(&json) else {
+                continue;
+            };
+            let age = pending.age_seconds(now() as u64);
+            if age > 15 * 60 {
+                let _ = self.db.set_status(&id, "expired", now());
+                let _ = self.db.clear_attempt(&id);
+                continue;
+            }
+            let Ok(attempt) = pending.attempt() else {
+                continue;
+            };
+            let account = Arc::new(Account {
+                id: id.clone(),
+                client: Client::new(Duration::from_secs(30)),
+                events: broadcast::channel(512).0,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                phase: Arc::new(Mutex::new("pending")),
+            });
+            self.accounts.lock().unwrap().insert(id.clone(), account.clone());
+            let service = self.clone();
+            let tag = id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = service.run_login(account, attempt).await {
+                    eprintln!("resumed login for {} ended: {e:#}", &tag[..8.min(tag.len())]);
+                }
+            });
+            resumed += 1;
+        }
+        Ok(resumed)
+    }
+
     /// Restart recovery: every session that has credentials keeps syncing.
     pub fn resume(&self) -> Result<usize> {
         let ids = self.db.bound_sessions()?;
@@ -273,6 +310,7 @@ impl Service {
                     match account.client.complete_login(&mut attempt).await {
                         Ok(state) => {
                             self.db.save_account(&account.id, &state, now())?;
+                            let _ = self.db.clear_attempt(&account.id);
                             self.finish(&account, "bound").await?;
                             self.spawn_sync(account.clone());
                             return Ok(());
@@ -317,6 +355,12 @@ impl Service {
     fn publish_qr(&self, account: &Account, attempt: &wxproto::client::LoginAttempt) -> Result<()> {
         let link = attempt.login_link();
         self.db.set_qr(&account.id, &link, &attempt.qr_png, now())?;
+        // Persist the challenge itself, so a restart keeps polling the QR the
+        // user is looking at instead of losing the scan.
+        let pending = wxproto::client::PendingQr::capture(attempt, now() as u64);
+        if let Ok(json) = serde_json::to_string(&pending) {
+            let _ = self.db.save_attempt(&account.id, &json);
+        }
         Ok(())
     }
 
