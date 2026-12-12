@@ -125,7 +125,7 @@ async fn open_proxy(proxy: &Socks5) -> Result<TcpStream> {
             &format!(
                 "connect to proxy {addr} (is the proxy up, and is this host's IP allow-listed?)"
             ),
-            5,
+            15,
             TcpStream::connect(addr),
         )
         .await
@@ -165,10 +165,10 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
     };
     let mut greeting = vec![0x05, methods.len() as u8];
     greeting.extend_from_slice(methods);
-    stage("proxy greeting", 10, stream.write_all(&greeting)).await?;
+    stage("proxy greeting", 15, stream.write_all(&greeting)).await?;
 
     let mut reply = [0u8; 2];
-    stage("proxy greeting reply", 10, stream.read_exact(&mut reply)).await?;
+    stage("proxy greeting reply", 15, stream.read_exact(&mut reply)).await?;
     ensure!(reply[0] == 0x05, "proxy is not SOCKS5");
     match reply[1] {
         0x00 => {}
@@ -182,9 +182,9 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
             auth.extend_from_slice(user.as_bytes());
             auth.push(pass.len() as u8);
             auth.extend_from_slice(pass.as_bytes());
-            stage("proxy auth", 10, stream.write_all(&auth)).await?;
+            stage("proxy auth", 15, stream.write_all(&auth)).await?;
             let mut answer = [0u8; 2];
-            stage("proxy auth reply", 10, stream.read_exact(&mut answer)).await?;
+            stage("proxy auth reply", 15, stream.read_exact(&mut answer)).await?;
             ensure!(answer[1] == 0x00, "proxy rejected the credentials");
         }
         0xff => bail!("proxy accepts none of the offered auth methods"),
@@ -197,12 +197,12 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
     let mut request = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
     request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&port.to_be_bytes());
-    stage("proxy CONNECT", 10, stream.write_all(&request)).await?;
+    stage("proxy CONNECT", 15, stream.write_all(&request)).await?;
 
     let mut head = [0u8; 4];
     stage(
         &format!("proxy CONNECT reply for {host}:{port} (does the proxy allow this host and port?)"),
-        15,
+        30,
         stream.read_exact(&mut head),
     )
     .await?;
@@ -219,7 +219,7 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
         other => bail!("proxy used an unknown address type {other}"),
     };
     let mut tail = vec![0u8; skip + 2];
-    stage("proxy CONNECT tail", 10, stream.read_exact(&mut tail)).await?;
+    stage("proxy CONNECT tail", 15, stream.read_exact(&mut tail)).await?;
     Ok(stream)
 }
 

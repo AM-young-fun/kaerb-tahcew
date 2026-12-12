@@ -421,7 +421,10 @@ async fn connect_host(host: &str, port: u16, timeout: Duration) -> Result<TcpStr
     if crate::proxy::enabled() {
         // One attempt: the proxy resolves the name, so there is no address list
         // to walk here.
-        return tokio::time::timeout(timeout, crate::proxy::connect(host, port))
+        // A proxy hop costs seconds, and the residential gateways add more, so
+        // give the proxied path a budget that matches (the plain path keeps the
+        // caller's).
+        return tokio::time::timeout(timeout.max(std::time::Duration::from_secs(90)), crate::proxy::connect(host, port))
             .await
             .map_err(|_| anyhow::anyhow!("connect to {host}:{port} via proxy timed out"))?;
     }
