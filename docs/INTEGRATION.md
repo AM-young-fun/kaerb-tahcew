@@ -20,6 +20,9 @@ curl -s http://127.0.0.1:8080/healthz
 
 ## 1. 部署
 
+三种方式：Docker（`Dockerfile` / `docker-compose.yml`）、PaaS（[RAILWAY.md](RAILWAY.md)）、
+自己的 VPS（[VPS.md](VPS.md)，含 Caddy 自动 HTTPS）。
+
 镜像已经在 GitHub 上构建并发布（每次推 `main` 自动更新），可以直接拉：
 
 ```bash

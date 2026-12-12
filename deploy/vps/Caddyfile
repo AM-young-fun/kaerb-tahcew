@@ -1,0 +1,10 @@
+{$WXAPI_DOMAIN} {
+	encode zstd gzip
+	# SSE（/v1/sessions/{id}/events）需要不缓冲、长连接
+	reverse_proxy wxapid:8080 {
+		flush_interval -1
+		transport http {
+			read_timeout 0
+		}
+	}
+}

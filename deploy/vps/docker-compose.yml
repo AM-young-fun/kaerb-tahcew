@@ -1,0 +1,47 @@
+# 一台有公网 IP 的 VPS 上的部署：wxapid + Caddy（自动 HTTPS）。
+#
+#   1. 把域名 A 记录指向这台 VPS
+#   2. cp .env.example .env && 改里面的值
+#   3. docker compose up -d
+#
+# Caddy 会自己申请证书；80/443 必须能从公网访问。
+services:
+  wxapid:
+    image: ${WXAPI_IMAGE:-ghcr.io/am-young-fun/kaerb-tahcew:latest}
+    restart: unless-stopped
+    environment:
+      WXAPI_API_KEY: ${WXAPI_API_KEY:?set WXAPI_API_KEY in .env}
+      WXAPI_DB: /data/wxapi.db
+      WXAPI_INCOMING: /data/incoming
+      WXAPI_PUBLIC_URL: https://${WXAPI_DOMAIN:?set WXAPI_DOMAIN in .env}
+      WXAPI_MAX_SESSIONS: ${WXAPI_MAX_SESSIONS:-32}
+      # 可选：Mochi bridge
+      WXAPI_MOCHI_SECRET: ${WXAPI_MOCHI_SECRET:-}
+      WXAPI_MOCHI_CALLBACK: ${WXAPI_MOCHI_CALLBACK:-}
+      WXAPI_MOCHI_NAME: ${WXAPI_MOCHI_NAME:-WeChat}
+      # 可选：出口代理（VPS 是机房 IP 时可能需要）
+      WXAPI_PROXY: ${WXAPI_PROXY:-}
+    volumes:
+      - wxapid-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - wxapid
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      WXAPI_DOMAIN: ${WXAPI_DOMAIN:?set WXAPI_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  wxapid-data:
+  caddy-data:
+  caddy-config:
