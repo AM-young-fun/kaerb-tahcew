@@ -199,6 +199,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/sessions/{id}/contacts", get(contacts))
         .route("/v1/sessions/{id}/messages", get(messages))
         .route("/v1/sessions/{id}/sync", post(sync_now))
+        .route("/v1/sessions/{id}/renew", post(renew_session))
         .route("/v1/mochi", get(mochi_diag))
         .route("/v1/proxy", get(proxy_diag))
         .route("/v1/sessions/{id}/send/text", post(send_text))
@@ -1141,4 +1142,12 @@ async fn import_session(
         "status": "bound",
         "qr_url": format!("/v1/sessions/{id}/qr.png"),
     })))
+}
+
+/// `POST /v1/sessions/{id}/renew` (API key): secautoauth, no scan needed.
+async fn renew_session(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(ctx.service.renew(&id).await?))
 }

@@ -554,6 +554,24 @@ impl Service {
         Ok(json!({ "to": to, "report": report? }))
     }
 
+    /// `secautoauth`: refresh the session without a scan. Exposed because a
+    /// restart can leave a stale cookie and this is the cheap way back.
+    pub async fn renew(&self, id: &str) -> Result<Value> {
+        let account = self.ensure_loaded(id)?;
+        let fresh = account
+            .client
+            .renew(&account.device_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("renew failed: {e:#}"))?;
+        self.db.save_account(id, &fresh, now())?;
+        let _ = self.db.save_cookie(id, &fresh.cookie);
+        Ok(json!({
+            "ok": true,
+            "own_username": fresh.own_username,
+            "uin": fresh.uin,
+        }))
+    }
+
     pub async fn sync_now(&self, id: &str) -> Result<usize> {
         let account = self.ensure_loaded(id)?;
         self.sync_once(&account).await
@@ -599,6 +617,7 @@ impl Service {
                     );
                     // A stale cookie shows up as a transport-level parse error;
                     // secautoauth renews without a scan, so try that once.
+                    let _ = self.db.set_error(&account.id, &text);
                     if text.contains("shortlink") || text.contains("-13") {
                         match account.client.renew(&account.device_name).await {
                             Ok(fresh) => {
@@ -608,7 +627,11 @@ impl Service {
                                 interval = Duration::from_secs(2);
                                 continue;
                             }
-                            Err(err) => eprintln!("renew failed: {err:#}"),
+                            Err(err) => {
+                                let reason = format!("renew failed: {err:#}");
+                                eprintln!("{reason}");
+                                let _ = self.db.set_error(&account.id, &reason);
+                            }
                         }
                     }
                     interval = Duration::from_secs(20);
