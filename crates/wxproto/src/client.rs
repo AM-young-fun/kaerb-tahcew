@@ -30,12 +30,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The native client version word. This is the Windows 4.2.1.11 build
-/// (`-229367541`), read off the installed client's own
-/// `net/host/cgi-mapping_-229367541.xml`; the older Linux 4.1.13.26 word
-/// (`-227271398`) is refused by the service with `-100 你的版本过低，请升级`.
-/// Override with `WXAPI_CLIENT_VERSION` when a newer word is needed.
-pub const CLIENT_VERSION: i32 = -229367541;
+/// The native client version word of WeChat 4.1.13.26 (`-227271398` as i32).
+/// It is the word a successful login on 2026-12-10 used, and it only works with
+/// the matching device type below: the server rejects a mismatched pair with
+/// `-100 / -106 你的版本过低`. Override with `WXAPI_CLIENT_VERSION` only together
+/// with a device type that client actually reports.
+pub const CLIENT_VERSION: i32 = -227271398;
 
 static CLIENT_VERSION_OVERRIDE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 
@@ -52,7 +52,7 @@ pub fn default_client_version() -> i32 {
 /// The profile the client advertises: a Linux desktop build.
 // Report a Windows profile: the server should see an ordinary Windows PC, not the
 // Linux build this crate is modelled on.
-pub const DEVICE_TYPE: &str = "Windows 10";
+pub const DEVICE_TYPE: &str = "UnifiedPCLinux x86_64";
 
 /// What the client reports as its 设备类型. `DEVICE_TYPE` stays the default;
 /// a binary may set this once at startup to present another platform profile.
