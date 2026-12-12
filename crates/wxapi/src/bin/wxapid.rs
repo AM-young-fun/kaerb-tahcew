@@ -345,6 +345,20 @@ async fn session_status(
     } else {
         format!("{}{}", ctx.public_base, qr_path)
     };
+    // What this session announces to WeChat, readable before scanning.
+    let profile = ctx
+        .service
+        .db()
+        .attempt_json(&row.id)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<wxproto::client::PendingQr>(&json).ok())
+        .map(|pending| {
+            json!({
+                "device_type": pending.device.device_type,
+                "client_version": pending.device.client_version,
+            })
+        });
     Ok(Json(json!({
         "session_id": row.id,
         "status": row.status,
@@ -355,6 +369,7 @@ async fn session_status(
         "uin": row.uin,
         "created_at": row.created_at,
         "device_name": row.device_name,
+        "profile": profile,
         "last_error": ctx.service.db().last_error(&row.id).ok().flatten(),
     })))
 }
