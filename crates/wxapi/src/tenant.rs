@@ -568,7 +568,9 @@ impl Service {
                         );
                     }
                     first = false;
-                    interval = Duration::from_secs(if count > 0 { 8 } else { 20 });
+                    // Reply latency is dominated by how late the poll notices the
+                    // message, so stay on 5 s right after news and 8 s when idle.
+                    interval = Duration::from_secs(if count > 0 { 5 } else { 8 });
                 }
                 Err(e) => {
                     eprintln!(

@@ -44,6 +44,8 @@ struct Ctx {
     api_key: String,
     public_base: String,
     mochi: Option<Mochi>,
+    /// What the last Mochi -> WeChat send did, shown by `GET /v1/mochi`.
+    mochi_sent: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
 }
 
 #[tokio::main]
@@ -177,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
         api_key,
         public_base,
         mochi,
+        mochi_sent: std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     let app = router(ctx);
     let addr = format!("{bind}:{port}");
@@ -706,9 +709,12 @@ async fn mochi_send(
         // Nothing to send is a success for Mochi (a silent bot), not an error.
         return Ok(Json(json!({ "ok": true, "skipped": "empty text" })));
     }
-    ctx.service
+    let outcome = ctx
+        .service
         .send_text(&session, &parsed.chat.id, &parsed.text)
-        .await?;
+        .await;
+    record_send(&ctx, "text", &parsed.chat.id, &outcome);
+    outcome?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -785,8 +791,22 @@ async fn mochi_send_image(
     if let Some(path) = temporary {
         let _ = std::fs::remove_file(path);
     }
+    record_send(&ctx, "image", &parsed.chat.id, &outcome);
     outcome?;
     Ok(Json(json!({ "ok": true })))
+}
+
+fn record_send<E: std::fmt::Display>(
+    ctx: &Ctx,
+    kind: &str,
+    to: &str,
+    outcome: &Result<Value, E>,
+) {
+    let value = match outcome {
+        Ok(_) => json!({ "kind": kind, "to": to, "ok": true }),
+        Err(e) => json!({ "kind": kind, "to": to, "ok": false, "error": e.to_string() }),
+    };
+    *ctx.mochi_sent.lock().unwrap() = Some(value);
 }
 
 fn mochi_session(ctx: &Ctx) -> Result<String, ApiError> {
@@ -1019,6 +1039,7 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     let pinned = ctx.mochi.as_ref().and_then(|m| m.session.clone());
     let resolved = ctx.service.mochi_session_id().ok().flatten();
     let bound = ctx.service.db().latest_bound_session().ok().flatten();
+    let last_send = ctx.mochi_sent.lock().unwrap().clone();
     let last = ctx.service.mochi_last().map(|r| {
         json!({
             "at": r.at,
@@ -1033,6 +1054,7 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
         "session_in_use": resolved,
         "latest_bound_session": bound,
         "last_forward": last,
+        "last_send": last_send,
         "hint": if !enabled {
             "WXAPI_MOCHI_SECRET missing or shorter than 16 characters"
         } else if callback.is_none() {
