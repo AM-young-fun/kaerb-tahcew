@@ -53,7 +53,9 @@ pub fn parse(url: &str) -> Result<Option<Socks5>> {
             let (user, pass) = credentials
                 .split_once(':')
                 .context("proxy credentials must be user:pass")?;
-            (Some(user.to_string()), Some(pass.to_string()))
+            // Both forms are accepted: a password pasted raw, and one that was
+            // percent-encoded for a URL. Decoding is what makes the second work.
+            (Some(percent_decode(user)), Some(percent_decode(pass)))
         }
         None => (None, None),
     };
@@ -195,6 +197,26 @@ async fn connect_via(proxy: &Socks5, host: &str, port: u16) -> Result<TcpStream>
     Ok(stream)
 }
 
+/// Undo `%XX` escapes; anything malformed is left as-is.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = &value[index + 1..index + 3];
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +235,13 @@ mod tests {
 
         let bare = parse("proxy.example:1080").unwrap().unwrap();
         assert_eq!(bare.host, "proxy.example");
+
+        // A password pasted already percent-encoded must still authenticate.
+        let encoded = parse("socks5://ann:p%40ss%3Aword@proxy.example:1080")
+            .unwrap()
+            .unwrap();
+        assert_eq!(encoded.user.as_deref(), Some("ann"));
+        assert_eq!(encoded.pass.as_deref(), Some("p@ss:word"));
 
         assert!(parse("socks5://proxy.example").is_err());
         assert!(parse("socks5://ann@proxy.example:1080").is_err());
