@@ -419,14 +419,23 @@ async fn read_record(
 /// so walk them with a slice of the total timeout each.
 async fn connect_host(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     if crate::proxy::enabled() {
-        // One attempt: the proxy resolves the name, so there is no address list
-        // to walk here.
-        // A proxy hop costs seconds, and the residential gateways add more, so
-        // give the proxied path a budget that matches (the plain path keeps the
-        // caller's).
-        return tokio::time::timeout(timeout.max(std::time::Duration::from_secs(90)), crate::proxy::connect(host, port))
-            .await
-            .map_err(|_| anyhow::anyhow!("connect to {host}:{port} via proxy timed out"))?;
+        // A residential gateway is slow and occasionally stalls; one failure
+        // there is not worth failing the whole login, so try twice.
+        let budget = timeout.max(std::time::Duration::from_secs(90));
+        let mut last = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            match tokio::time::timeout(budget, crate::proxy::connect(host, port)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => last = Some(e),
+                Err(_) => {
+                    last = Some(anyhow::anyhow!("connect to {host}:{port} via proxy timed out"))
+                }
+            }
+        }
+        return Err(last.unwrap_or_else(|| anyhow::anyhow!("proxy connect failed")));
     }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last = None;

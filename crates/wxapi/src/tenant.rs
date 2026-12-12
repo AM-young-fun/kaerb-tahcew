@@ -182,7 +182,20 @@ impl Service {
             .insert(id.clone(), account.clone());
 
         let name = self.computer_name();
-        let first = account.client.start_qr_login(&name).await?;
+        // One retry: the QR request crosses the same slow egress, and a single
+        // stall should not surface to the page as "创建会话失败".
+        let first = match account.client.start_qr_login(&name).await {
+            Ok(attempt) => attempt,
+            Err(first_error) => {
+                eprintln!("qr request failed, retrying once: {first_error:#}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                account
+                    .client
+                    .start_qr_login(&name)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("qr request failed twice: {e:#}"))?
+            }
+        };
         self.publish_qr(&account, &first)?;
         let link = first.login_link();
 
