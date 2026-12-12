@@ -195,6 +195,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/sessions/{id}/messages", get(messages))
         .route("/v1/sessions/{id}/sync", post(sync_now))
         .route("/v1/mochi", get(mochi_diag))
+        .route("/v1/proxy", get(proxy_diag))
         .route("/v1/sessions/{id}/send/text", post(send_text))
         .route("/v1/sessions/{id}/send/image", post(send_image))
         .route("/v1/sessions/{id}/send/video", post(send_video))
@@ -979,4 +980,56 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
             "ok"
         },
     })))
+}
+
+/// `GET /v1/proxy` (API key): can this process reach WeChat directly, and can it
+/// reach it through the proxy? Both attempts happen here, in this container, so
+/// "the host can but the container cannot" becomes a number, not a guess.
+async fn proxy_diag(State(ctx): State<Ctx>) -> Json<Value> {
+    let _ = &ctx;
+    let started = std::time::Instant::now();
+    let direct = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(("long.weixin.qq.com", 80u16)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => json!({ "ok": true }),
+        Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+        Err(_) => json!({ "ok": false, "error": "timed out after 5s" }),
+    };
+    let direct_ms = started.elapsed().as_millis();
+
+    let started = std::time::Instant::now();
+    let via_proxy = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        wxproto::proxy::connect("long.weixin.qq.com", 80),
+    )
+    .await
+    {
+        Ok(Ok(_)) => json!({ "ok": true }),
+        Ok(Err(e)) => json!({ "ok": false, "error": format!("{e:#}") }),
+        Err(_) => json!({ "ok": false, "error": "timed out after 20s" }),
+    };
+    let proxy_ms = started.elapsed().as_millis();
+
+    let configured = wxproto::proxy::configured();
+    Json(json!({
+        "proxy": configured.map(|p| json!({
+            "host": p.host,
+            "port": p.port,
+            "auth": p.user.is_some(),
+        })),
+        "direct": { "target": "long.weixin.qq.com:80", "ms": direct_ms, "result": direct },
+        "through_proxy": { "target": "long.weixin.qq.com:80", "ms": proxy_ms, "result": via_proxy },
+        "hint": if !wxproto::proxy::enabled() {
+            "no proxy configured: WXAPI_PROXY is empty"
+        } else if via_proxy["ok"] == json!(true) {
+            "proxy works from inside this container"
+        } else if direct["ok"] == json!(true) {
+            "direct egress works, the proxy does not - check the proxy's allow-list for this host's egress IP"
+        } else {
+            "neither path reaches WeChat from this container"
+        },
+    }))
 }
