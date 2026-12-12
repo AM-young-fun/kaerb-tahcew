@@ -125,6 +125,18 @@ impl Service {
         self.mochi_last.lock().unwrap().clone()
     }
 
+    /// Adopt an existing `account.json`: build the session row, then start the
+    /// sync loop. This is how a deployment gets an account without a scan (and
+    /// without the version check the credential exchange enforces).
+    pub fn import_account(&self, json: &str) -> Result<String> {
+        let raw = wxproto::crypto::random::<16>().context("generate a session id")?;
+        let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        self.db
+            .insert_bound_session(&id, &self.computer_name(), json, now())?;
+        self.ensure_loaded(&id)?;
+        Ok(id)
+    }
+
     /// The session replies go out from: the pinned one, else the newest bound.
     pub fn mochi_session_id(&self) -> Result<Option<String>> {
         match self.mochi.as_ref() {

@@ -255,6 +255,20 @@ impl Db {
         Ok(blob)
     }
 
+    /// Insert a session that is already bound, from credentials obtained
+    /// elsewhere (an existing `account.json`). Skips the QR flow entirely.
+    pub fn insert_bound_session(&self, id: &str, device_name: &str, json: &str, now: i64) -> Result<()> {
+        let account: AccountState = serde_json::from_str(json)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions
+             (id, created_at, updated_at, status, device_name, account_json, own_username, uin)
+             VALUES (?1, ?2, ?2, 'bound', ?3, ?4, ?5, ?6)",
+            params![id, now, device_name, json, account.own_username, account.uin as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn save_account(&self, id: &str, account: &AccountState, now: i64) -> Result<()> {
         let json = serde_json::to_string(account)?;
         let conn = self.conn.lock().unwrap();

@@ -189,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
 fn router(ctx: Ctx) -> Router {
     let guarded = Router::new()
         .route("/v1/sessions", get(list_sessions).post(create_session))
+        .route("/v1/sessions/import", post(import_session))
         .route("/v1/sessions/{id}", get(session_status).delete(logout))
         .route("/v1/sessions/{id}/events", get(events))
         .route("/v1/sessions/{id}/chats", get(chats))
@@ -1033,4 +1034,28 @@ async fn proxy_diag(State(ctx): State<Ctx>) -> Json<Value> {
             "neither path reaches WeChat from this container"
         },
     }))
+}
+
+/// `POST /v1/sessions/import` (API key): take an `account.json` produced by
+/// another install and adopt it as a bound session - no QR, no password.
+async fn import_session(
+    State(ctx): State<Ctx>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let raw = std::str::from_utf8(&body)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "body is not UTF-8".into()))?;
+    // Accept either the bare account object or {"account": {...}}.
+    let json = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(mut map)) => match map.remove("account") {
+            Some(account) => account.to_string(),
+            None => raw.to_string(),
+        },
+        _ => return Err(ApiError(StatusCode::BAD_REQUEST, "body must be JSON".into())),
+    };
+    let id = ctx.service.import_account(&json)?;
+    Ok(Json(json!({
+        "session_id": id,
+        "status": "bound",
+        "qr_url": format!("/v1/sessions/{id}/qr.png"),
+    })))
 }

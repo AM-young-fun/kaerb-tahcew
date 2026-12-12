@@ -106,7 +106,10 @@ impl DeviceProfile {
                 && !self.device_type.is_empty()
                 && self.device_type.len() <= 1024
                 && !self.device_type.contains('\0')
-                && self.client_version == default_client_version(),
+                // Not an equality check: an imported `account.json` carries the
+                // word its own install logged in with, and that is the correct
+                // one to keep using.
+                && self.client_version != 0,
             "invalid native device profile"
         );
         Ok(())
