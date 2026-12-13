@@ -183,6 +183,20 @@ async fn main() -> anyhow::Result<()> {
     };
     let app = router(ctx);
     let addr = format!("{bind}:{port}");
+    // One line an operator can grep for, with everything needed to tell a healthy start
+    // from a misconfigured one. Railway shows stdout as-is, so this is the first thing
+    // in the deploy log.
+    println!(
+        "wxapid starting: version={} bind={addr} db={} key={} incoming={}",
+        version_label(),
+        db_path.display(),
+        if std::env::var("WXAPI_API_KEY").map(|k| !k.is_empty()).unwrap_or(false) {
+            "set"
+        } else {
+            "unset"
+        },
+        std::env::var("WXAPI_INCOMING").unwrap_or_else(|_| "(default)".into()),
+    );
     println!("wxapid listening on http://{addr} (db: {})", db_path.display());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;

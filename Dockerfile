@@ -37,7 +37,19 @@ COPY --from=build /src/target/release/wxapid /usr/local/bin/wxapid
 ENV WXAPI_BIND=0.0.0.0 \
     WXAPI_PORT=8080 \
     WXAPI_DB=/data/wxapi.db \
-    WXAPI_INCOMING=/data/incoming
+    WXAPI_INCOMING=/data/incoming \
+    RUST_BACKTRACE=1
+
+# Logging policy, deliberately explicit:
+#
+#   * the process writes everything to stdout/stderr and to nothing else - no log
+#     files, no rotation, nothing under /data except the database and temporary media;
+#   * `println!`/`eprintln!` are line-buffered, so a line is visible as soon as it is
+#     written, without a TTY;
+#   * the container runs the binary with the exec form, so the process is PID 1 and
+#     the platform captures its stdout/stderr directly.
+#
+# That is what `docker logs -f <container>` and Railway's deploy logs read.
 
 VOLUME ["/data"]
 EXPOSE 8080

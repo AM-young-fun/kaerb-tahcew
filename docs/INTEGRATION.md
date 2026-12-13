@@ -9,6 +9,43 @@
 
 ---
 
+## 日志在哪
+
+**只有一条通道：容器的 stdout / stderr。** 不写日志文件、不做轮转，`/data` 里只有
+SQLite 和临时媒体 —— 所以日志不会因为卷而被翻出来，也不会自己留档。
+
+- 容器里进程是 **PID 1**（镜像用 `ENTRYPOINT ["/usr/local/bin/wxapid"]` 的 exec 形式），
+  平台直接收它的 stdout/stderr；
+- Rust 的 `println!/eprintln!` 是**行缓冲**，没有 TTY 也会一行一行刷出来，
+  不需要额外加 `stdbuf` 或 `-u`。
+
+### 本地
+
+```bash
+docker run --rm -p 8080:8080 -e WXAPI_API_KEY=change-me -v wxapid-data:/data wxapid
+docker logs -f <container-id>          # 跟日志
+```
+
+### Railway
+
+- **Deploy logs**：构建 + 启动阶段（镜像编译、`wxapid starting: …` 那一行）；
+- **Service / Runtime logs**：运行期流量日志（下面的 `[mmtls]`、`webhook` 等）；
+- CLI：`railway logs`（`railway logs -d` 看部署阶段）。
+
+**日志是临时的**：服务重启/重新部署后旧日志不保留 ✓。要留档需要在平台侧把 stdout
+接出去（Railway 的 log drain / 你自己的采集），容器本身不做这件事 ✓。
+
+### 值得 grep 的几行
+
+| 行 | 含义 |
+| --- | --- |
+| `wxapid starting: version=… bind=… db=… key=set|unset incoming=…` | 每次启动的第一行。`key=unset` 而 bind 又不是回环，进程会拒绝启动并说明原因 |
+| `wxapid listening on http://…` | 端口已绑定，可以打请求了 |
+| `[mmtls] ServerHello: key_id=… region=…` | 与微信服务端握手成功 |
+| `[mmtls] application NOOP opened` | 会话可用 |
+| `empty reply … retrying once` | 载体空回包，正在重试（偶发，转瞬即过） |
+| `webhook <url> answered HTTP <n>` / `webhook <url> failed:` | 回调投递结果 |
+
 ## 运维与机器人接口（都需要 API key，除了带签名的那四个）
 
 | 方法 | 路径 | 作用 |
