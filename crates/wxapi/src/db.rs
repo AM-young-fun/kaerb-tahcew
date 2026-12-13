@@ -536,7 +536,7 @@ impl Db {
                 return Ok(found);
             }
         }
-        // Nothing in the address book. A bare legacy id ("gbyandgirls") has no
+        // Nothing in the address book. A bare legacy id ("legacyid") has no
         // prefix to recognise it by, but the bridge echoes back the peer ids it
         // received, and those are exact - so an identity-looking string is kept
         // rather than rejected. Display names (CJK, spaces) still 404.

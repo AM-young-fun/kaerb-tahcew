@@ -197,6 +197,8 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/sessions/{id}/events", get(events))
         .route("/v1/sessions/{id}/chats", get(chats))
         .route("/v1/sessions/{id}/contacts", get(contacts))
+            .route("/v1/sessions/{id}/groups", get(groups))
+            .route("/v1/sessions/{id}/room", get(room))
         .route("/v1/sessions/{id}/messages", get(messages))
         .route("/v1/sessions/{id}/sync", post(sync_now))
         .route("/v1/sessions/{id}/renew", post(renew_session))
@@ -271,6 +273,11 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 }
 
 #[derive(Debug)]
+#[derive(Deserialize)]
+struct PeerQuery {
+    peer: String,
+}
+
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -418,6 +425,56 @@ async fn chats(
 ) -> Result<Json<Value>, ApiError> {
     let chats = ctx.service.db().chats(&id, query.limit.unwrap_or(50))?;
     Ok(Json(json!({ "chats": chats })))
+}
+
+/// Groups the account is in.
+///
+/// The address book is the first source, but a room the account is actually chatting
+/// in is not guaranteed to be there - on the live account `contactsync` is rejected and
+/// the fallback returns four contacts, none of them a room. So the chat list is folded
+/// in as well, which is what makes `/groups` non-empty for such an account.
+async fn groups(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let db = ctx.service.db();
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for contact in db.contacts(&id)? {
+        if contact.is_group && seen.insert(contact.username.clone()) {
+            out.push(json!({ "peer": contact.username, "display": contact.display() }));
+        }
+    }
+    for chat in db.chats(&id, 500)? {
+        if chat.is_group && seen.insert(chat.peer.clone()) {
+            out.push(json!({ "peer": chat.peer, "display": chat.display }));
+        }
+    }
+    Ok(Json(json!({ "groups": out })))
+}
+
+/// One room's roster, with the nicknames the server sends for each member.
+async fn room(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Query(query): Query<PeerQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let account = ctx.service.ensure_loaded(&id)?;
+    let peer = ctx.service.resolve(&id, &query.peer)?;
+    let roster = account.client.room_members(&peer, 0).await?;
+    let members: Vec<Value> = roster
+        .members
+        .iter()
+        .zip(roster.display_names.iter())
+        .map(|(username, display)| json!({ "username": username, "display": display }))
+        .collect();
+    let member_count = members.len();
+    Ok(Json(json!({
+        "peer": peer,
+        "version": roster.version,
+        "members": members,
+        "member_count": member_count,
+        "owner": roster.owner,
+        "admins": roster.admins,
+        "replace_admins": roster.replace_admins,
+    })))
 }
 
 async fn contacts(

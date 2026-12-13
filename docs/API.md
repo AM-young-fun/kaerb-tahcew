@@ -92,6 +92,8 @@ actually received it, so an alias can be checked.
 | `POST /api/send/video` | `path` - mp4, `seconds` > 0 (the reported play time; the file is not transcoded) | **`thumb`**: a JPEG for the recipient's preview; without it the bubble is black. |
 | `POST /api/send/voice` | `path` - 16 kHz mono WAV, encoded to SILK, or `duration_ms` for the reported length |
 | `POST /api/send/file` | `path` or `url` - any file, sent as a WeChat `appmsg` attachment (message type 49). Files above 25 MiB would need a reservation. |
+| `GET /v1/sessions/{id}/groups` / `GET /api/groups` | the rooms the account is in: address book first, then rooms seen in the chat list, with a display name each |
+| `GET /v1/sessions/{id}/room?peer=…` / `GET /api/room?peer=…` | one room's roster: `members: [{username, display}]` (display is the nickname the server sends), `member_count`, `owner`, `admins`. Needs a live session |
 
 Any of the four media bodies (and the probe) also accepts `url` instead of `path`:
 the file is downloaded to `<state-dir>/incoming/` under a generated name, streamed

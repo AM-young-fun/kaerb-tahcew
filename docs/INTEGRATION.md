@@ -176,6 +176,12 @@ curl -s -X POST $BASE/v1/sessions/$SID/send/voice \
   -d '{"to":"wxid_abc","path":"/data/a.wav","duration_ms":3000}'
 ```
 
+# 群列表（通讯录里没有的群，会从聊天列表补上）
+curl -s -H "x-api-key: $KEY" "$BASE/v1/sessions/$SID/groups"
+
+# 群成员名册：display 就是服务端给的成员昵称
+curl -s -H "x-api-key: $KEY" "$BASE/v1/sessions/$SID/room?peer=<群id>@chatroom"
+
 # 文件（附件），和其他发送同一套：path 或 url
 curl -s -X POST $BASE/v1/sessions/$SID/send/file \
   -H "x-api-key: $KEY" -H "content-type: application/json" \
