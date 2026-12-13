@@ -603,7 +603,12 @@ mod tests {
         .expect("contacts");
         assert_eq!(db.resolve("s1", "备注").unwrap().as_deref(), Some("wxid_a"));
         assert_eq!(db.resolve("s1", "Nick").unwrap().as_deref(), Some("wxid_a"));
-        assert!(db.resolve("s1", "nobody").unwrap().is_none());
+        // An identity-looking string is passed through even when the address book has
+        // never heard of it - that is how a bare legacy id reaches the bridge. A
+        // display name is not, so a typo still 404s instead of being sent to.
+        assert_eq!(db.resolve("s1", "nobody").unwrap().as_deref(), Some("nobody"));
+        assert!(db.resolve("s1", "有 人").unwrap().is_none());
+        assert!(db.resolve("s1", "张三").unwrap().is_none());
         // A raw identity is passed through without a lookup.
         assert_eq!(
             db.resolve("s1", "wxid_zzz").unwrap().as_deref(),
