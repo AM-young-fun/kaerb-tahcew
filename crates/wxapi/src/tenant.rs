@@ -656,6 +656,41 @@ impl Service {
             .filter_map(|message| crate::stored_message(message, &own))
             .collect();
         let inserted = self.db.insert_messages(&account.id, &stored)?;
+        // Names for people the address book does not know yet (group members
+        // mostly): look a couple up per sync so the bridge can say who spoke.
+        let known = self.db.contacts(&account.id).unwrap_or_default();
+        let mut unknown: Vec<String> = stored
+            .iter()
+            .filter(|m| !m.outgoing)
+            .map(|m| m.from.clone())
+            .filter(|from| {
+                !from.is_empty() && !known.iter().any(|c| &c.username == from)
+            })
+            .collect();
+        unknown.sort();
+        unknown.dedup();
+        unknown.truncate(2);
+        if !unknown.is_empty() {
+            let client = account.client.clone();
+            let db = self.db.clone();
+            let id = account.id.clone();
+            tokio::spawn(async move {
+                for chunk in unknown.chunks(2) {
+                    if let Ok(found) = client.lookup_contacts(chunk).await {
+                        let rows: Vec<wxproto::media::StoredContact> = found
+                            .into_iter()
+                            .map(|c| wxproto::media::StoredContact {
+                                username: c.username,
+                                nickname: c.nickname,
+                                remark: c.remark,
+                                is_group: c.is_group,
+                            })
+                            .collect();
+                        let _ = db.upsert_contacts(&id, &rows);
+                    }
+                }
+            });
+        }
         self.db.save_cursor(&account.id, &next)?;
         if let Some(state) = account.client.account() {
             let _ = self.db.save_cookie(&account.id, &state.cookie);

@@ -469,6 +469,32 @@ impl Db {
         Ok(out)
     }
 
+    /// Add or update a few contacts without touching the rest of the book.
+    pub fn upsert_contacts(&self, id: &str, contacts: &[StoredContact]) -> Result<()> {
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare(
+                "INSERT OR REPLACE INTO contacts (session_id, username, nickname, remark, is_group)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for contact in contacts {
+                statement.execute(params![
+                    id,
+                    contact.username,
+                    contact.nickname,
+                    contact.remark,
+                    contact.is_group as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn replace_contacts(&self, id: &str, contacts: &[StoredContact]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
