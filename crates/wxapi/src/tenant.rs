@@ -44,6 +44,10 @@ pub struct MochiReport {
     pub at: i64,
     pub message_id: String,
     pub outcome: String,
+    /// What names the envelope actually carried, so "Mochi still shows an id"
+    /// can be checked against what we sent.
+    pub chat_name: String,
+    pub sender_name: String,
 }
 
 /// A Mochi custom-channel bridge: Mochi signs requests to us, we sign messages
@@ -782,6 +786,8 @@ impl Service {
                 at: now(),
                 message_id: id,
                 outcome,
+                chat_name: body["chat"]["name"].as_str().unwrap_or("").to_string(),
+                sender_name: body["sender"]["name"].as_str().unwrap_or("").to_string(),
             });
         });
     }
