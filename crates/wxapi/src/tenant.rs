@@ -677,6 +677,48 @@ impl Service {
         // Resolve *before* forwarding: the whole point is that Mochi never sees a
         // bare id for someone we could have named. Four lookups max, and a
         // failure just means the id is used as before.
+        // Group members are usually not in the address book, so getcontact
+        // cannot name them; the room roster can. One roster call names everyone
+        // in that room at once.
+        if !unknown.is_empty() {
+            let mut groups: Vec<String> = stored
+                .iter()
+                .filter(|m| !m.outgoing && m.peer.ends_with("@chatroom"))
+                .map(|m| m.peer.clone())
+                .collect();
+            groups.sort();
+            groups.dedup();
+            for room in groups.iter().take(2) {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    account.client.room_members(room, 0),
+                )
+                .await
+                {
+                    Ok(Ok(roster)) => {
+                        let rows: Vec<wxproto::media::StoredContact> = roster
+                            .members
+                            .iter()
+                            .zip(roster.display_names.iter())
+                            .filter_map(|(member, name)| {
+                                let name = name.as_deref().filter(|n| !n.is_empty())?;
+                                Some(wxproto::media::StoredContact {
+                                    username: member.clone(),
+                                    nickname: Some(name.to_string()),
+                                    remark: None,
+                                    is_group: false,
+                                })
+                            })
+                            .collect();
+                        if let Err(e) = self.db.upsert_contacts(&account.id, &rows) {
+                            eprintln!("cannot cache room members: {e:#}");
+                        }
+                    }
+                    Ok(Err(e)) => eprintln!("room roster failed for {room}: {e:#}"),
+                    Err(_) => eprintln!("room roster timed out for {room}"),
+                }
+            }
+        }
         if !unknown.is_empty() {
             for chunk in unknown.chunks(2) {
                 match tokio::time::timeout(
