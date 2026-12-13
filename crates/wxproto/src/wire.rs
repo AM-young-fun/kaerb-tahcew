@@ -498,14 +498,25 @@ pub fn decode_add_message(input: &[u8], own_username: &str) -> Result<AddMessage
         from.clone()
     };
     let content = sk_string(&f, 5)?;
-    let content_text = String::from_utf8(content.clone()).ok();
+    let mut content_text = String::from_utf8(content.clone()).ok();
+    // In a room the AddMsg sender is the room itself and the member is written
+    // into the text as "<id>:\n<body>". Split it out: everything downstream
+    // (per-person state, tarot draws, the bridge's sender field) keys on a
+    // person, and a room id makes every member look like the same speaker.
+    let (sender, stripped) = match content_text.as_deref() {
+        Some(text) => split_room_sender(&from, text),
+        None => (from.clone(), None),
+    };
+    if let Some(rest) = stripped {
+        content_text = Some(rest);
+    }
     let server_message_id = match p::optional(&f, 12)? {
         Some(p::Value::Varint(v)) if *v != 0 => Some(v.to_string()),
         _ => None,
     };
-    let outgoing = from == own_username;
+    let outgoing = sender == own_username;
     Ok(AddMessage {
-        from,
+        from: sender,
         to,
         peer,
         outgoing,
@@ -2432,5 +2443,67 @@ mod tests {
         assert!(is_group_id("1@chatroom"));
         assert!(is_group_id("x@im.chatroom"));
         assert!(!is_group_id("wxid_abc"));
+    }
+}
+
+/// In a room the AddMsg sender is the room itself and the member is written into
+/// the text as "<id>:\n<body>". Returns the member and the body without the
+/// prefix; anything that does not look like an identity is left untouched.
+pub fn split_room_sender(from: &str, text: &str) -> (String, Option<String>) {
+    if !is_group_id(from) {
+        return (from.to_string(), None);
+    }
+    let Some((who, rest)) = text.split_once(":\n") else {
+        return (from.to_string(), None);
+    };
+    // Legacy ids are letters only ("gbyandgirls"), so a bare word cannot be told
+    // apart by its charset; length is the only cheap discriminator. Four-letter
+    // words like "note:" are prose, real ids are longer.
+    let plausible = !who.is_empty()
+        && who.len() <= 64
+        && !who.contains(char::is_whitespace)
+        && (who.starts_with("wxid_")
+            || who.ends_with("@chatroom")
+            || (who.len() >= 6
+                && who
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))));
+    if plausible {
+        (who.to_string(), Some(rest.to_string()))
+    } else {
+        (from.to_string(), None)
+    }
+}
+
+#[cfg(test)]
+mod room_sender_tests {
+    use super::split_room_sender;
+
+    #[test]
+    fn a_room_prefix_names_the_member() {
+        let (who, body) = split_room_sender("123@chatroom", "wxid_abc123:\n@bot hello");
+        assert_eq!(who, "wxid_abc123");
+        assert_eq!(body.as_deref(), Some("@bot hello"));
+    }
+
+    #[test]
+    fn a_plain_body_is_left_alone() {
+        let (who, body) = split_room_sender("123@chatroom", "just talking");
+        assert_eq!(who, "123@chatroom");
+        assert!(body.is_none());
+    }
+
+    #[test]
+    fn a_direct_message_is_never_split() {
+        let (who, body) = split_room_sender("wxid_abc", "wxid_abc:\nhi");
+        assert_eq!(who, "wxid_abc");
+        assert!(body.is_none());
+    }
+
+    #[test]
+    fn prose_with_a_colon_does_not_look_like_an_id() {
+        let (who, body) = split_room_sender("123@chatroom", "note:\nsomething");
+        assert_eq!(who, "123@chatroom");
+        assert!(body.is_none());
     }
 }
