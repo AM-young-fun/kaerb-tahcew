@@ -31,9 +31,8 @@ pub async fn download(url: &str, dir: &Path, max_bytes: u64) -> Result<Downloade
         .timeout(std::time::Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent("wxapi/0.1 (+native protocol client)");
-    if let Some(url) = crate::proxy_url() {
-        builder = builder.proxy(reqwest::Proxy::all(&url).context("proxy url")?);
-    }
+    // No SOCKS5 here on purpose: this fetches media from an arbitrary public
+    // host, not from WeChat, and the residential gateway only slows it down.
     let client = builder.build().context("build the download client")?;
 
     let mut response = client.get(url).send().await.context("request failed")?;

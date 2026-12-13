@@ -46,6 +46,9 @@ struct Ctx {
     mochi: Option<Mochi>,
     /// What the last Mochi -> WeChat send did, shown by `GET /v1/mochi`.
     mochi_sent: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    /// Newest first: a reply posts the image, then the text, so one slot hid
+    /// the image result behind the text.
+    mochi_sends: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
 }
 
 #[tokio::main]
@@ -180,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
         public_base,
         mochi,
         mochi_sent: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        mochi_sends: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
     };
     let app = router(ctx);
     let addr = format!("{bind}:{port}");
@@ -786,13 +790,21 @@ async fn mochi_send(
         // Nothing to send is a success for Mochi (a silent bot), not an error.
         return Ok(Json(json!({ "ok": true, "skipped": "empty text" })));
     }
-    let outcome = ctx
-        .service
-        .send_text(&session, &parsed.chat.id, &parsed.text)
-        .await;
-    record_send(&ctx, "text", &parsed.chat.id, &outcome);
-    outcome?;
-    Ok(Json(json!({ "ok": true })))
+    // Acknowledge at once; a WeChat send through a residential gateway can take
+    // minutes and Mochi's HTTP client gives up long before that.
+    {
+        let ctx = ctx.clone();
+        let to = parsed.chat.id.clone();
+        let text = parsed.text.clone();
+        tokio::spawn(async move {
+            let outcome = ctx.service.send_text(&session, &to, &text).await;
+            if let Err(e) = &outcome {
+                eprintln!("mochi text send failed: {e:#}");
+            }
+            record_send(&ctx, "text", &to, &outcome);
+        });
+    }
+    Ok(Json(json!({ "ok": true, "queued": true })))
 }
 
 #[derive(Deserialize)]
@@ -852,25 +864,26 @@ async fn mochi_send_image(
         (path.display().to_string(), Some(path))
     };
 
-    let outcome = ctx
-        .service
-        .send_media(
-            &session,
-            &parsed.chat.id,
-            if temporary.is_none() { Some(path.as_str()) } else { None },
-            if temporary.is_some() { Some(path.as_str()) } else { None },
-            MediaKind::Image,
-            0,
-            0,
-            false,
-        )
-        .await;
-    if let Some(path) = temporary {
-        let _ = std::fs::remove_file(path);
+    {
+        let ctx = ctx.clone();
+        let to = parsed.chat.id.clone();
+        let url = if temporary.is_none() { Some(path.clone()) } else { None };
+        let file = if temporary.is_some() { Some(path.clone()) } else { None };
+        tokio::spawn(async move {
+            let outcome = ctx
+                .service
+                .send_media(&session, &to, url.as_deref(), file.as_deref(), MediaKind::Image, 0, 0, false)
+                .await;
+            if let Err(e) = &outcome {
+                eprintln!("mochi image send failed: {e:#}");
+            }
+            if let Some(file) = &temporary {
+                let _ = std::fs::remove_file(file);
+            }
+            record_send(&ctx, "image", &to, &outcome);
+        });
     }
-    record_send(&ctx, "image", &parsed.chat.id, &outcome);
-    outcome?;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "queued": true })))
 }
 
 fn record_send<E: std::fmt::Display>(
@@ -880,10 +893,16 @@ fn record_send<E: std::fmt::Display>(
     outcome: &Result<Value, E>,
 ) {
     let value = match outcome {
-        Ok(_) => json!({ "kind": kind, "to": to, "ok": true }),
-        Err(e) => json!({ "kind": kind, "to": to, "ok": false, "error": e.to_string() }),
+        Ok(_) => json!({ "kind": kind, "to": to, "ok": true, "at": now_millis() }),
+        Err(e) => json!({ "kind": kind, "to": to, "ok": false, "error": e.to_string(), "at": now_millis() }),
     };
-    *ctx.mochi_sent.lock().unwrap() = Some(value);
+    eprintln!("mochi <- {value}");
+    *ctx.mochi_sent.lock().unwrap() = Some(value.clone());
+    let mut recent = ctx.mochi_sends.lock().unwrap();
+    recent.push_front(value);
+    while recent.len() > 20 {
+        recent.pop_back();
+    }
 }
 
 fn mochi_session(ctx: &Ctx) -> Result<String, ApiError> {
@@ -1117,6 +1136,14 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     let resolved = ctx.service.mochi_session_id().ok().flatten();
     let bound = ctx.service.db().latest_bound_session().ok().flatten();
     let last_send = ctx.mochi_sent.lock().unwrap().clone();
+    let recent_sends: Vec<Value> = ctx
+        .mochi_sends
+        .lock()
+        .unwrap()
+        .iter()
+        .take(20)
+        .cloned()
+        .collect();
     let last = ctx.service.mochi_last().map(|r| {
         json!({
             "at": r.at,
@@ -1132,6 +1159,7 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
         "latest_bound_session": bound,
         "last_forward": last,
         "last_send": last_send,
+        "recent_sends": recent_sends,
         "hint": if !enabled {
             "WXAPI_MOCHI_SECRET missing or shorter than 16 characters"
         } else if callback.is_none() {
