@@ -9,6 +9,24 @@
 
 ---
 
+## 运维与机器人接口（都需要 API key，除了带签名的那四个）
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/v1/sessions/{id}/renew` | 走 `secautoauth` 续期，不需要重新扫码。会话失效但密码态还在时用它，而不是重建会话 |
+| POST | `/v1/sessions/import` | 把另一个安装产出的 `account.json` 直接采用为已绑定会话（不需要二维码、不需要密码）。body 可以是裸对象，也可以是 `{"account": {...}}` |
+| GET | `/v1/mochi` | 机器人桥诊断：是否开启、往哪 POST、上一次转发的结果是什么。回答"@mochi 为什么没回"，不用翻日志 |
+| GET | `/v1/proxy` | 在**容器内**同时探测直连与走代理两条出口（`long.weixin.qq.com:80`），把"宿主机能通、容器不能"变成一个数字而不是猜测 |
+
+四个 `/mochi/*` 是给机器人桥用的**签名回调**（不是 API key，走 `mochi_check` 的签名校验）：
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/mochi/ping` | 存活探针，回 `{"ok":true,"version":1,"bot":"mochi"}` |
+| POST | `/mochi/login` | 机器人登录/拿会话名 |
+| POST | `/mochi/send` | 发文本；空文本算成功（沉默的机器人不是错误） |
+| POST | `/mochi/send-image` | 发图片，`path` 或 `url` |
+
 ## 健康检查
 
 `GET /healthz` 不需要 key，返回服务是否起来、绑在哪儿：它只回答"进程活着"，不代表

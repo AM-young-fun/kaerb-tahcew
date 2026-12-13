@@ -85,6 +85,7 @@ pub struct Service {
 }
 
 impl Service {
+    #[allow(clippy::too_many_arguments)] // wires the service together
     pub fn new(
         db: Db,
         incoming: PathBuf,
