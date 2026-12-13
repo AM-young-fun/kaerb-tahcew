@@ -669,14 +669,19 @@ impl Service {
             .collect();
         unknown.sort();
         unknown.dedup();
-        unknown.truncate(2);
+        unknown.truncate(4);
+        // Resolve *before* forwarding: the whole point is that Mochi never sees a
+        // bare id for someone we could have named. Four lookups max, and a
+        // failure just means the id is used as before.
         if !unknown.is_empty() {
-            let client = account.client.clone();
-            let db = self.db.clone();
-            let id = account.id.clone();
-            tokio::spawn(async move {
-                for chunk in unknown.chunks(2) {
-                    if let Ok(found) = client.lookup_contacts(chunk).await {
+            for chunk in unknown.chunks(2) {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    account.client.lookup_contacts(chunk),
+                )
+                .await
+                {
+                    Ok(Ok(found)) => {
                         let rows: Vec<wxproto::media::StoredContact> = found
                             .into_iter()
                             .map(|c| wxproto::media::StoredContact {
@@ -686,10 +691,14 @@ impl Service {
                                 is_group: c.is_group,
                             })
                             .collect();
-                        let _ = db.upsert_contacts(&id, &rows);
+                        if let Err(e) = self.db.upsert_contacts(&account.id, &rows) {
+                            eprintln!("cannot cache contact names: {e:#}");
+                        }
                     }
+                    Ok(Err(e)) => eprintln!("contact lookup failed: {e:#}"),
+                    Err(_) => eprintln!("contact lookup timed out"),
                 }
-            });
+            }
         }
         self.db.save_cursor(&account.id, &next)?;
         if let Some(state) = account.client.account() {
