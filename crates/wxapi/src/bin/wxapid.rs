@@ -435,6 +435,11 @@ async fn chats(
 /// in as well, which is what makes `/groups` non-empty for such an account.
 async fn groups(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let db = ctx.service.db();
+    // An unknown session is a 404 here like everywhere else, rather than an empty list
+    // that reads as "an account with no groups".
+    if db.session(&id)?.is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no session {id}")));
+    }
     let mut out: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for contact in db.contacts(&id)? {
