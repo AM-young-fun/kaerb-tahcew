@@ -517,12 +517,26 @@ pub struct InboundImage {
     pub md5: Option<String>,
 }
 
-/// Pulls the attribute value out of an XML blob (`name="value"`).
+/// Pulls an attribute value out of an XML tag, matching the name exactly:
+/// searching for "length=\"" would otherwise hit "cdnthumblength".
 fn xml_attr(xml: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=\"");
-    let start = xml.find(&needle)? + needle.len();
-    let end = xml[start..].find('"')? + start;
-    Some(xml[start..end].to_string())
+    let mut from = 0;
+    while let Some(offset) = xml[from..].find(&needle) {
+        let at = from + offset;
+        let boundary = xml[..at]
+            .chars()
+            .next_back()
+            .map(|c| c.is_whitespace() || c == '<')
+            .unwrap_or(true);
+        if boundary {
+            let start = at + needle.len();
+            let end = xml[start..].find('"')? + start;
+            return Some(xml[start..end].to_string());
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// Reads the `<img>` descriptor from the content of a type-3 message. The
