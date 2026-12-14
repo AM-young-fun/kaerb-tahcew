@@ -329,6 +329,52 @@ pub fn stored_message(
     })
 }
 
+/// The text of a `<tag>` element in a WeChat XML blob, unescaped.
+fn tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(unescape_xml(&xml[start..end]))
+}
+
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// A quote-reply arrives as appmsg XML: the quoted message inside `<refermsg>`
+/// and the new text as `<title>`. Models cannot see any of that unless it is
+/// spelled out, so the reference becomes a readable prefix on the text.
+fn appmsg_text(message: &wxproto::wire::AddMessage) -> String {
+    let Some(xml) = message.content_text.as_deref() else {
+        return "[链接/文件]".into();
+    };
+    let body = tag_text(xml, "title").unwrap_or_default();
+    if let Some(start) = xml.find("<refermsg>") {
+        let inner = &xml[start..];
+        let end = inner.find("</refermsg>").unwrap_or(inner.len());
+        let quoted = &inner[..end];
+        let who = tag_text(quoted, "displayname").unwrap_or_default();
+        let content = tag_text(quoted, "content").unwrap_or_default();
+        let quoted = if content.is_empty() { "[非文字内容]" } else { &content };
+        if body.is_empty() {
+            return format!("[引用 {}: {}]", who, quoted);
+        }
+        return format!("[引用 {}: {}]\n{}", who, quoted, body);
+    }
+    let des = tag_text(xml, "des").or_else(|| tag_text(xml, "url")).unwrap_or_default();
+    match (body.is_empty(), des.is_empty()) {
+        (false, false) => format!("{body} — {des}"),
+        (false, true) => body,
+        (true, false) => des,
+        (true, true) => "[链接/文件]".into(),
+    }
+}
+
 fn describe(message: &wxproto::wire::AddMessage) -> String {
     match message.message_type {
         1 => message.content_text.clone().unwrap_or_default(),
@@ -336,7 +382,7 @@ fn describe(message: &wxproto::wire::AddMessage) -> String {
         34 => "[语音]".into(),
         43 => "[视频]".into(),
         47 => "[表情]".into(),
-        49 => "[链接/文件]".into(),
+        49 => appmsg_text(message),
         51 => "[已读回执]".into(),
         10000 => "[系统消息]".into(),
         other => format!("[type {other}]"),
@@ -2329,6 +2375,54 @@ async fn sync_loop(
 /// Kept for symmetry with the router; silences an unused-import lint.
 #[allow(dead_code)]
 fn _unused(_: HashMap<String, String>) {}
+
+#[cfg(test)]
+mod appmsg_tests {
+    use super::*;
+
+    fn message(xml: &str) -> wxproto::wire::AddMessage {
+        wxproto::wire::AddMessage {
+            from: "wxid_a".into(),
+            to: "wxid_me".into(),
+            peer: "wxid_a".into(),
+            outgoing: false,
+            server_message_id: None,
+            message_type: 49,
+            content: Vec::new(),
+            content_text: Some(xml.to_string()),
+            created_at: 0,
+            sequence: None,
+        }
+    }
+
+    #[test]
+    fn a_quote_becomes_readable_text() {
+        let xml = "<msg><appmsg><title>我也觉得</title><type>57</type><refermsg>\
+                   <displayname>高博远</displayname><content>今天下雨了</content>\
+                   </refermsg></appmsg></msg>";
+        let text = describe(&message(xml));
+        assert_eq!(text, "[引用 高博远: 今天下雨了]\n我也觉得");
+    }
+
+    #[test]
+    fn a_quote_of_a_picture_says_so() {
+        let xml = "<msg><appmsg><title>哈哈</title><refermsg>\
+                   <displayname>Ada</displayname><content>[图片]</content></refermsg></appmsg></msg>";
+        assert!(describe(&message(xml)).contains("Ada"));
+        assert!(describe(&message(xml)).contains("[图片]"));
+    }
+
+    #[test]
+    fn a_plain_link_keeps_its_title() {
+        let xml = "<msg><appmsg><title>一篇文章</title><des>副标题</des></appmsg></msg>";
+        assert_eq!(describe(&message(xml)), "一篇文章 — 副标题");
+    }
+
+    #[test]
+    fn unreadable_xml_still_describes_something() {
+        assert_eq!(describe(&message("not xml")), "[链接/文件]");
+    }
+}
 
 #[cfg(test)]
 mod resolve_tests {
