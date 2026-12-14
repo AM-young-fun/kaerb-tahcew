@@ -91,6 +91,8 @@ pub struct Service {
     mochi: Option<Mochi>,
     /// What the last Mochi callback attempt did, for `GET /v1/mochi`.
     mochi_last: Arc<Mutex<Option<MochiReport>>>,
+    /// Newest first, so the picture report survives the text that follows it.
+    mochi_history: Arc<Mutex<std::collections::VecDeque<MochiReport>>>,
     http: reqwest::Client,
     accounts: Arc<Mutex<HashMap<String, Arc<Account>>>>,
 }
@@ -117,6 +119,7 @@ impl Service {
             webhook,
             mochi,
             mochi_last: Arc::new(Mutex::new(None)),
+            mochi_history: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             http: {
                 let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
                 if let Some(url) = crate::proxy_url() {
@@ -136,6 +139,10 @@ impl Service {
 
     pub fn mochi_last(&self) -> Option<MochiReport> {
         self.mochi_last.lock().unwrap().clone()
+    }
+
+    pub fn mochi_history(&self) -> Vec<MochiReport> {
+        self.mochi_history.lock().unwrap().iter().cloned().collect()
     }
 
     /// Adopt an existing `account.json`: build the session row, then start the
@@ -793,6 +800,7 @@ impl Service {
         let session = session.to_string();
         let message = message.clone();
         let report = self.mochi_last.clone();
+        let history = self.mochi_history.clone();
         tokio::spawn(async move {
             let contacts = db.contacts(&session).unwrap_or_default();
             let name_of = |who: &str| {
@@ -873,7 +881,7 @@ impl Service {
                 "mochi -> {} for {} (peer {}, at {}): {}",
                 callback, id, message.peer, message.at, outcome
             );
-            *report.lock().unwrap() = Some(MochiReport {
+            let entry = MochiReport {
                 at: now(),
                 message_id: id,
                 outcome,
@@ -881,7 +889,13 @@ impl Service {
                 sender_name: body["sender"]["name"].as_str().unwrap_or("").to_string(),
                 image: image_error,
                 image_note,
-            });
+            };
+            *report.lock().unwrap() = Some(entry.clone());
+            let mut recent = history.lock().unwrap();
+            recent.push_front(entry);
+            while recent.len() > 20 {
+                recent.pop_back();
+            }
         });
     }
 

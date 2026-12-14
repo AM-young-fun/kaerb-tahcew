@@ -1135,6 +1135,22 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     let pinned = ctx.mochi.as_ref().and_then(|m| m.session.clone());
     let resolved = ctx.service.mochi_session_id().ok().flatten();
     let bound = ctx.service.db().latest_bound_session().ok().flatten();
+    let recent_forwards: Vec<Value> = ctx
+        .service
+        .mochi_history()
+        .into_iter()
+        .take(20)
+        .map(|r| {
+            json!({
+                "at": r.at,
+                "outcome": r.outcome,
+                "chat_name": r.chat_name,
+                "sender_name": r.sender_name,
+                "image": r.image,
+                "image_note": r.image_note,
+            })
+        })
+        .collect();
     let last_send = ctx.mochi_sent.lock().unwrap().clone();
     let recent_sends: Vec<Value> = ctx
         .mochi_sends
@@ -1163,6 +1179,7 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
         "latest_bound_session": bound,
         "last_forward": last,
         "last_send": last_send,
+        "recent_forwards": recent_forwards,
         "recent_sends": recent_sends,
         "hint": if !enabled {
             "WXAPI_MOCHI_SECRET missing or shorter than 16 characters"
