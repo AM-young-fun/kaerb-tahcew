@@ -224,6 +224,7 @@ fn router(ctx: Ctx) -> Router {
         // this shows exactly what WeChat sent.
         .route("/v1/debug/last-media", get(debug_last_media))
         .route("/v1/debug/fetch-media", get(debug_fetch_media))
+        .route("/v1/debug/egress", get(debug_egress))
         .route("/v1/mochi", get(mochi_diag))
         .route("/v1/proxy", get(proxy_diag))
         .route("/v1/sessions/{id}/send/text", post(send_text))
@@ -801,11 +802,13 @@ async fn mochi_send(
         let to = parsed.chat.id.clone();
         let text = parsed.text.clone();
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let outcome = ctx.service.send_text(&session, &to, &text).await;
+            let elapsed = started.elapsed().as_millis() as u64;
             if let Err(e) = &outcome {
                 eprintln!("mochi text send failed: {e:#}");
             }
-            record_send(&ctx, "text", &to, &outcome);
+            record_send_ms(&ctx, "text", &to, &outcome, elapsed);
         });
     }
     Ok(Json(json!({ "ok": true, "queued": true })))
@@ -874,17 +877,19 @@ async fn mochi_send_image(
         let url = if temporary.is_none() { Some(path.clone()) } else { None };
         let file = if temporary.is_some() { Some(path.clone()) } else { None };
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let outcome = ctx
                 .service
                 .send_media(&session, &to, url.as_deref(), file.as_deref(), MediaKind::Image, 0, 0, false)
                 .await;
+            let elapsed = started.elapsed().as_millis() as u64;
             if let Err(e) = &outcome {
                 eprintln!("mochi image send failed: {e:#}");
             }
             if let Some(file) = &temporary {
                 let _ = std::fs::remove_file(file);
             }
-            record_send(&ctx, "image", &to, &outcome);
+            record_send_ms(&ctx, "image", &to, &outcome, elapsed);
         });
     }
     Ok(Json(json!({ "ok": true, "queued": true })))
@@ -896,9 +901,19 @@ fn record_send<E: std::fmt::Display>(
     to: &str,
     outcome: &Result<Value, E>,
 ) {
+    record_send_ms(ctx, kind, to, outcome, 0);
+}
+
+fn record_send_ms<E: std::fmt::Display>(
+    ctx: &Ctx,
+    kind: &str,
+    to: &str,
+    outcome: &Result<Value, E>,
+    elapsed_ms: u64,
+) {
     let value = match outcome {
-        Ok(_) => json!({ "kind": kind, "to": to, "ok": true, "at": now_millis() }),
-        Err(e) => json!({ "kind": kind, "to": to, "ok": false, "error": e.to_string(), "at": now_millis() }),
+        Ok(_) => json!({ "kind": kind, "to": to, "ok": true, "at": now_millis(), "ms": elapsed_ms }),
+        Err(e) => json!({ "kind": kind, "to": to, "ok": false, "error": e.to_string(), "at": now_millis(), "ms": elapsed_ms }),
     };
     eprintln!("mochi <- {value}");
     *ctx.mochi_sent.lock().unwrap() = Some(value.clone());
@@ -1304,4 +1319,38 @@ async fn debug_fetch_media(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiErr
         Ok(detail) => Ok(Json(json!({ "ok": true, "detail": detail }))),
         Err(e) => Ok(Json(json!({ "ok": false, "error": format!("{e:#}") }))),
     }
+}
+
+/// `GET /v1/debug/egress?host=..&port=..` (API key): TCP connect time to a host
+/// directly and through the configured proxy - the number that says whether a
+/// slow media hop is the proxy or the destination.
+async fn debug_egress(
+    State(_ctx): State<Ctx>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let host = query.get("host").cloned().unwrap_or_else(|| "long.weixin.qq.com".into());
+    let port: u16 = query.get("port").and_then(|p| p.parse().ok()).unwrap_or(80);
+    let started = std::time::Instant::now();
+    let direct = match tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => json!({ "ok": true, "ms": started.elapsed().as_millis() }),
+        Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+        Err(_) => json!({ "ok": false, "error": "timed out" }),
+    };
+    let started = std::time::Instant::now();
+    let proxied = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        wxproto::proxy::connect(&host, port),
+    )
+    .await
+    {
+        Ok(Ok(_)) => json!({ "ok": true, "ms": started.elapsed().as_millis() }),
+        Ok(Err(e)) => json!({ "ok": false, "error": format!("{e:#}") }),
+        Err(_) => json!({ "ok": false, "error": "timed out" }),
+    };
+    Json(json!({ "host": host, "port": port, "direct": direct, "through_proxy": proxied }))
 }
