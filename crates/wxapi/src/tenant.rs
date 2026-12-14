@@ -890,8 +890,50 @@ impl Service {
             // it; the descriptor travels in `raw`. Failure is not fatal: the text
             // still says "[图片]" and the reason goes to the report.
             let mut images = Vec::new();
+            let mut videos = Vec::new();
             let mut image_error: Option<String> = None;
             let mut image_note: Option<String> = None;
+            if message.message_type == 43 {
+                match &message.raw {
+                    Some(raw) => {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            wxproto::media::download_inbound_video(&wx, raw),
+                        )
+                        .await
+                        {
+                            Ok(Ok((mime, bytes, thumb, seconds))) => {
+                                image_note = Some(format!(
+                                    "{mime} {} KB{}",
+                                    bytes.len() / 1024,
+                                    seconds.map(|s| format!(", {s}s")).unwrap_or_default()
+                                ));
+                                if bytes.len() <= 12 * 1024 * 1024 {
+                                    videos.push(json!({
+                                        "name": format!("wechat-{}.mp4", message.at),
+                                        "mimeType": mime,
+                                        "data": BASE64.encode(&bytes),
+                                    }));
+                                } else {
+                                    image_error = Some(format!("video is {} bytes", bytes.len()));
+                                }
+                                if let Some((thumb_mime, thumb_bytes)) = thumb {
+                                    if thumb_bytes.len() <= 6 * 1024 * 1024 {
+                                        images.push(json!({
+                                            "name": format!("wechat-thumb-{}.jpg", message.at),
+                                            "mimeType": thumb_mime,
+                                            "data": BASE64.encode(&thumb_bytes),
+                                        }));
+                                    }
+                                }
+                            }
+                            Ok(Err(e)) => image_error = Some(format!("{e:#}")),
+                            Err(_) => image_error = Some("video download timed out".into()),
+                        }
+                    }
+                    None => image_error = Some("no video descriptor on the message".into()),
+                }
+            }
             if message.message_type == 3 {
                 match &message.raw {
                     Some(raw) => {
@@ -933,6 +975,7 @@ impl Service {
                 "sender": { "id": message.from, "name": name_of(&message.from) },
                 "text": message.text,
                 "images": images,
+                "video": videos,
                 "mentionsBot": !is_group || message.text.contains('@'),
                 "addressesOthers": false,
                 "timestamp": i64::from(message.at) * 1000,

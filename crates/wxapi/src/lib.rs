@@ -329,7 +329,7 @@ pub fn stored_message(
         raw: match message.message_type {
             // 49 as well: a quote-reply is appmsg XML and its refermsg is the
             // only place that says what kind of message was quoted.
-            3 | 47 | 49 => Some(message.content.clone()),
+            3 | 43 | 47 | 49 => Some(message.content.clone()),
             _ => None,
         },
     })

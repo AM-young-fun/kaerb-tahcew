@@ -586,7 +586,7 @@ pub async fn download_inbound_image(
         if file_id.is_empty() {
             continue;
         }
-        match download_object(&config, &state, file_id, image.length.unwrap_or(0)).await {
+        match download_object(&config, &state, file_id, image.length.unwrap_or(0), "2").await {
             Ok(raw) if !raw.is_empty() => {
                 eprintln!("picture source: {kind}, {} bytes", raw.len());
                 let key_text = image
@@ -683,7 +683,7 @@ pub async fn probe_inbound_image(client: &Client, content: &[u8]) -> Result<Stri
     let config = cdn_config(client).await?;
     let state = client.require_account()?;
     let claimed = image.length.unwrap_or(0);
-    let raw = download_object(&config, &state, &image.file_id, claimed).await?;
+    let raw = download_object(&config, &state, &image.file_id, claimed, "2").await?;
     let raw = trim_to_block(&raw);
     let head = hex::encode(&raw[..raw.len().min(16)]);
     let mut note = format!(
@@ -715,6 +715,114 @@ pub async fn probe_inbound_image(client: &Client, content: &[u8]) -> Result<Stri
     Ok(note)
 }
 
+/// A received video message (`<videomsg …/>`).
+#[derive(Clone, Debug, Default)]
+pub struct InboundVideo {
+    pub file_id: String,
+    pub aes_key: Option<String>,
+    pub length: Option<usize>,
+    pub thumb_id: String,
+    pub thumb_key: Option<String>,
+    pub thumb_length: Option<usize>,
+    pub play_seconds: Option<u32>,
+}
+
+/// Reads the `<videomsg>` descriptor of a type-43 message.
+pub fn parse_inbound_video(content: &[u8]) -> Option<InboundVideo> {
+    let text = String::from_utf8_lossy(content);
+    let start = text.find("<videomsg")?;
+    let end = text[start..].find('>').map(|i| start + i).unwrap_or(text.len());
+    let tag = &text[start..end];
+    let file_id = xml_attr(tag, "cdnvideourl")?;
+    Some(InboundVideo {
+        file_id,
+        aes_key: xml_attr(tag, "aeskey").or_else(|| xml_attr(tag, "cdnrawvideoaeskey")),
+        length: xml_attr(tag, "length").and_then(|v| v.parse().ok()),
+        thumb_id: xml_attr(tag, "cdnthumburl").unwrap_or_default(),
+        thumb_key: xml_attr(tag, "cdnthumbaeskey"),
+        thumb_length: xml_attr(tag, "cdnthumblength").and_then(|v| v.parse().ok()),
+        play_seconds: xml_attr(tag, "playlength").and_then(|v| v.parse().ok()),
+    })
+}
+
+/// A picture or video signature somewhere in the bytes.
+fn media_magic(bytes: &[u8]) -> Option<(&'static str, usize)> {
+    if let Some(at) = find_image(bytes) {
+        return Some((if bytes[at..].starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" }, at));
+    }
+    let mp4 = bytes
+        .windows(4)
+        .position(|w| w == b"ftyp")
+        .map(|i| i.saturating_sub(4))?;
+    Some(("video/mp4", mp4))
+}
+
+/// Decrypts (or recognises as plain) a downloaded object with any of the keys
+/// the message offers.
+fn decode_object(raw: &[u8], keys: &[Vec<u8>]) -> Option<(&'static str, Vec<u8>)> {
+    if let Some((mime, at)) = media_magic(raw) {
+        return Some((mime, raw[at..].to_vec()));
+    }
+    for key in keys {
+        let padded = trim_to_block(raw);
+        if let Ok(plain) = crate::crypto::aes_128_ecb_decrypt(key, &padded) {
+            if let Some((mime, at)) = media_magic(&plain) {
+                return Some((mime, plain[at..].to_vec()));
+            }
+        }
+    }
+    None
+}
+
+fn key_of(hex_text: Option<&str>) -> Vec<Vec<u8>> {
+    hex_text
+        .and_then(|t| hex::decode(t.trim()).ok())
+        .filter(|k| k.len() == 16)
+        .map(|k| vec![k])
+        .unwrap_or_default()
+}
+
+/// Downloads a received video and its thumbnail, decrypted.
+pub async fn download_inbound_video(
+    client: &Client,
+    content: &[u8],
+) -> Result<(String, Vec<u8>, Option<(String, Vec<u8>)>, Option<u32>)> {
+    let video = parse_inbound_video(content)
+        .ok_or_else(|| anyhow::anyhow!("no video descriptor in the message"))?;
+    let config = cdn_config(client).await?;
+    let state = client.require_account()?;
+    let raw = download_object(
+        &config,
+        &state,
+        &video.file_id,
+        video.length.unwrap_or(0),
+        "4",
+    )
+    .await?;
+    let keys = key_of(video.aes_key.as_deref());
+    let (mime, bytes) = decode_object(&raw, &keys)
+        .ok_or_else(|| anyhow::anyhow!("cannot decode the video ({} bytes)", raw.len()))?;
+    let mut thumb = None;
+    if !video.thumb_id.is_empty() {
+        if let Ok(thumb_raw) = download_object(
+            &config,
+            &state,
+            &video.thumb_id,
+            video.thumb_length.unwrap_or(0),
+            "2",
+        )
+        .await
+        {
+            if let Some((mime, bytes)) = decode_object(&thumb_raw, &key_of(video.thumb_key.as_deref())) {
+                if matches!(mime, "image/jpeg" | "image/png") {
+                    thumb = Some((mime.to_string(), bytes));
+                }
+            }
+        }
+    }
+    Ok((mime.to_string(), bytes, thumb, video.play_seconds))
+}
+
 /// The raw object behind the newest picture message, undecoded: for working out
 /// a representation locally instead of one deploy per guess.
 pub async fn download_inbound_raw(
@@ -725,7 +833,7 @@ pub async fn download_inbound_raw(
         .ok_or_else(|| anyhow::anyhow!("no image descriptor in the message"))?;
     let config = cdn_config(client).await?;
     let state = client.require_account()?;
-    let raw = download_object(&config, &state, &image.file_id, image.length.unwrap_or(0)).await?;
+    let raw = download_object(&config, &state, &image.file_id, image.length.unwrap_or(0), "2").await?;
     Ok((raw, last_reply()))
 }
 
@@ -735,6 +843,7 @@ async fn download_object(
     state: &crate::client::AccountState,
     file_id: &str,
     length: usize,
+    filetype: &str,
 ) -> Result<Vec<u8>> {
     // The descriptor's `length` is the size of the representation it describes,
     // not necessarily what the CDN serves now (a substituted reply can be
@@ -744,7 +853,7 @@ async fn download_object(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let bytes = download_range(config, state, file_id, end, attempt).await?;
+        let bytes = download_range(config, state, file_id, end, attempt, filetype).await?;
         let total = last_totalsize();
         match total {
             Some(total) if bytes.len() < total && attempt < 3 => {
@@ -771,6 +880,7 @@ async fn download_range(
     file_id: &str,
     rangeend: usize,
     sequence: usize,
+    filetype: &str,
 ) -> Result<Vec<u8>> {
     let mut fields = Fields::new();
     f(&mut fields, "acceptdupack", "1");
@@ -779,7 +889,7 @@ async fn download_range(
     f(&mut fields, "clientversion", state.device.client_version.to_string());
     f(&mut fields, "clientostype", state.device.device_type.as_bytes().to_vec());
     f(&mut fields, "fileid", file_id.to_string());
-    f(&mut fields, "filetype", "2");
+    f(&mut fields, "filetype", filetype.to_string());
     f(&mut fields, "largesvideo", "0");
     f(&mut fields, "nettype", "1");
     f(&mut fields, "rangeend", rangeend.to_string());
