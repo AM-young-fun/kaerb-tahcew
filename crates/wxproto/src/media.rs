@@ -578,6 +578,7 @@ pub async fn download_inbound_image(
                 let key =
                     hex::decode(key.trim()).map_err(|e| anyhow::anyhow!("bad aeskey: {e}"))?;
                 ensure!(key.len() == 16, "aeskey is {} bytes", key.len());
+                let raw = trim_to_block(&raw);
                 let plain = crate::crypto::aes_128_ecb_decrypt(&key, &raw)?;
                 let start = plain
                     .windows(3)
@@ -603,6 +604,7 @@ pub async fn probe_inbound_image(client: &Client, content: &[u8]) -> Result<Stri
     let state = client.require_account()?;
     let claimed = image.length.unwrap_or(0);
     let raw = download_object(&config, &state, &image.file_id, claimed).await?;
+    let raw = trim_to_block(&raw);
     let head = hex::encode(&raw[..raw.len().min(16)]);
     let mut note = format!(
         "fileid {} chars, claim {} bytes, got {} bytes, head {head}",
@@ -649,7 +651,10 @@ async fn download_object(
     f(&mut fields, "filetype", "2");
     f(&mut fields, "largesvideo", "0");
     f(&mut fields, "nettype", "1");
-    f(&mut fields, "rangeend", length.saturating_sub(1).to_string());
+    // `length` is the plaintext size, and the ciphertext is padded past it, so
+    // asking for exactly `length - 1` truncates the last block and decryption
+    // fails with "invalid CDN ciphertext".
+    f(&mut fields, "rangeend", (length + 96).max(1024).to_string());
     f(&mut fields, "rangestart", "0");
     f(&mut fields, "seq", "1");
     f(&mut fields, "ver", config.version.to_string());
@@ -674,6 +679,13 @@ async fn download_object(
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("all CDN endpoints failed")))
+}
+
+/// Cuts a reply down to a whole number of AES blocks: the CDN may hand back a
+/// few trailing bytes past the object.
+fn trim_to_block(raw: &[u8]) -> Vec<u8> {
+    let usable = raw.len() - raw.len() % 16;
+    raw[..usable].to_vec()
 }
 
 fn sniff_mime(bytes: &[u8]) -> String {
