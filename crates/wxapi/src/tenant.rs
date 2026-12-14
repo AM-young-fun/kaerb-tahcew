@@ -156,8 +156,8 @@ impl Service {
             .latest_bound_session()?
             .ok_or_else(|| anyhow!("no bound session"))?;
         let account = self.ensure_loaded(&id)?;
-        let (mime, bytes) = wxproto::media::download_inbound_image(&account.client, &raw).await?;
-        Ok(format!("type {kind}: {mime}, {} bytes", bytes.len()))
+        let detail = wxproto::media::probe_inbound_image(&account.client, &raw).await?;
+        Ok(format!("type {kind}: {detail}"))
     }
 
     pub fn last_media(&self) -> Option<(i32, Vec<u8>)> {

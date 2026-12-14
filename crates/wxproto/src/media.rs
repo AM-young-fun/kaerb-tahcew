@@ -593,6 +593,45 @@ pub async fn download_inbound_image(
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no CDN file id")))
 }
 
+/// Same as `download_inbound_image`, but reports every step instead of failing:
+/// what the descriptor claimed, how many bytes came back, and what the
+/// decryption said. Used by the debug route.
+pub async fn probe_inbound_image(client: &Client, content: &[u8]) -> Result<String> {
+    let image = parse_inbound_image(content)
+        .ok_or_else(|| anyhow::anyhow!("no image descriptor in the message"))?;
+    let config = cdn_config(client).await?;
+    let state = client.require_account()?;
+    let claimed = image.length.unwrap_or(0);
+    let raw = download_object(&config, &state, &image.file_id, claimed).await?;
+    let head = hex::encode(&raw[..raw.len().min(16)]);
+    let mut note = format!(
+        "fileid {} chars, claim {} bytes, got {} bytes, head {head}",
+        image.file_id.len(),
+        claimed,
+        raw.len()
+    );
+    match image.aes_key.as_deref().map(|k| hex::decode(k.trim())) {
+        Some(Ok(key)) if key.len() == 16 => match crate::crypto::aes_128_ecb_decrypt(&key, &raw) {
+            Ok(plain) => {
+                let start = plain
+                    .windows(3)
+                    .position(|w| w == [0xFF, 0xD8, 0xFF])
+                    .or_else(|| plain.windows(4).position(|w| w == b"\x89PNG"))
+                    .unwrap_or(0);
+                note.push_str(&format!(
+                    "; decrypted {} bytes, image at offset {start}, mime {}",
+                    plain.len(),
+                    sniff_mime(&plain[start..])
+                ));
+            }
+            Err(e) => note.push_str(&format!("; decrypt failed: {e:#}")),
+        },
+        Some(Err(e)) => note.push_str(&format!("; bad aeskey: {e}")),
+        _ => note.push_str("; no aeskey"),
+    }
+    Ok(note)
+}
+
 /// `POST /downloadbig`: one range of an object, as the client fetches pictures.
 async fn download_object(
     config: &CdnConfig,
