@@ -513,6 +513,7 @@ pub struct InboundImage {
     pub mid_id: String,
     pub thumb_id: String,
     pub aes_key: Option<String>,
+    pub thumb_key: Option<String>,
     pub length: Option<usize>,
     pub md5: Option<String>,
 }
@@ -553,6 +554,7 @@ pub fn parse_inbound_image(content: &[u8]) -> Option<InboundImage> {
         mid_id: xml_attr(image, "cdnmidimgurl").unwrap_or_default(),
         thumb_id: xml_attr(image, "cdnthumburl").unwrap_or_default(),
         aes_key: xml_attr(image, "aeskey").or_else(|| xml_attr(image, "cdnthumbaeskey")),
+        thumb_key: xml_attr(image, "cdnthumbaeskey"),
         length: xml_attr(image, "length").and_then(|v| v.parse().ok()),
         md5: xml_attr(image, "md5"),
     })
@@ -587,13 +589,19 @@ pub async fn download_inbound_image(
         match download_object(&config, &state, file_id, image.length.unwrap_or(0)).await {
             Ok(raw) if !raw.is_empty() => {
                 eprintln!("picture source: {kind}, {} bytes", raw.len());
-                let key = image
+                let key_text = image
                     .aes_key
-                    .as_deref()
+                    .clone()
                     .ok_or_else(|| anyhow::anyhow!("picture message carries no aeskey"))?;
-                let key =
-                    hex::decode(key.trim()).map_err(|e| anyhow::anyhow!("bad aeskey: {e}"))?;
-                ensure!(key.len() == 16, "aeskey is {} bytes", key.len());
+                let mut keys: Vec<Vec<u8>> = Vec::new();
+                for text in [key_text.clone(), image.thumb_key.clone().unwrap_or_default()] {
+                    if let Ok(key) = hex::decode(text.trim()) {
+                        if key.len() == 16 && !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                }
+                ensure!(!keys.is_empty(), "picture message has no usable aeskey");
                 // The reply can carry the padded object plus a little trailing
                 // data: the descriptor's length gives the exact ciphertext size
                 // (plaintext rounded up to the block), so try that before the
@@ -604,15 +612,24 @@ pub async fn download_inbound_image(
                     candidates.push(raw[..padded].to_vec());
                 }
                 candidates.push(trim_to_block(&raw));
+                // The CDN sometimes answers with a transformed representation
+                // (istrans/rsppicformat); it may be plain bytes or use the
+                // thumbnail's key, so try every combination before failing.
                 let mut plain = None;
                 let mut failure = None;
-                for candidate in &candidates {
-                    match crate::crypto::aes_128_ecb_decrypt(&key, candidate) {
-                        Ok(decrypted) => {
-                            plain = Some(decrypted);
-                            break;
+                'outer: for candidate in &candidates {
+                    if let Some(start) = find_image(&candidate) {
+                        plain = Some(candidate[start..].to_vec());
+                        break;
+                    }
+                    for key in &keys {
+                        match crate::crypto::aes_128_ecb_decrypt(key, candidate) {
+                            Ok(decrypted) => {
+                                plain = Some(decrypted);
+                                break 'outer;
+                            }
+                            Err(e) => failure = Some(e),
                         }
-                        Err(e) => failure = Some(e),
                     }
                 }
                 let plain = plain.ok_or_else(|| {
@@ -762,6 +779,14 @@ async fn download_object(
 fn trim_to_block(raw: &[u8]) -> Vec<u8> {
     let usable = raw.len() - raw.len() % 16;
     raw[..usable].to_vec()
+}
+
+/// Where a JPEG or PNG starts inside a byte slice, if it does.
+fn find_image(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(3)
+        .position(|w| w == [0xFF, 0xD8, 0xFF])
+        .or_else(|| bytes.windows(4).position(|w| w == b"\x89PNG"))
 }
 
 fn sniff_mime(bytes: &[u8]) -> String {
