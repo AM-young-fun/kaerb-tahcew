@@ -161,7 +161,14 @@ impl Service {
     }
 
     pub fn last_media(&self) -> Option<(i32, Vec<u8>)> {
-        self.last_media.lock().unwrap().clone()
+        if let Some(media) = self.last_media.lock().unwrap().clone() {
+            return Some(media);
+        }
+        // Deployments restart the process, and the one thing a debugging session
+        // needs is the message that was just received. Keep it on disk.
+        let raw = std::fs::read(media_cache_path()).ok()?;
+        let (kind, rest) = raw.split_first()?;
+        Some((i32::from(*kind), rest.to_vec()))
     }
 
     pub fn mochi_history(&self) -> Vec<MochiReport> {
@@ -701,8 +708,15 @@ impl Service {
             .filter(|m| matches!(m.message_type, 3 | 47) && m.raw.is_some())
             .next_back()
         {
-            *self.last_media.lock().unwrap() =
-                Some((media.message_type, media.raw.clone().unwrap_or_default()));
+            let content = media.raw.clone().unwrap_or_default();
+            let path = media_cache_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut file = vec![media.message_type as u8];
+            file.extend_from_slice(&content);
+            let _ = std::fs::write(&path, file);
+            *self.last_media.lock().unwrap() = Some((media.message_type, content));
         }
         let inserted = self.db.insert_messages(&account.id, &stored)?;
         // Names for people the address book does not know yet (group members
@@ -852,7 +866,9 @@ impl Service {
                 match &message.raw {
                     Some(raw) => {
                         match tokio::time::timeout(
-                            std::time::Duration::from_secs(25),
+                            // getcdndns plus the download both cross the
+                            // residential gateway; 25 s was not enough.
+                            std::time::Duration::from_secs(90),
                             wxproto::media::download_inbound_image(&wx, raw),
                         )
                         .await
@@ -1153,5 +1169,16 @@ mod tests {
         assert!(request.contains("\"session_id\":\"sess-1\""), "{request}");
         assert!(request.contains("\"event_id\":\""), "{request}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Where the newest media message is kept between restarts.
+pub fn media_cache_path() -> PathBuf {
+    match std::env::var("WXAPI_DB") {
+        Ok(db) if !db.is_empty() => PathBuf::from(db)
+            .parent()
+            .map(|p| p.join("last-media.bin"))
+            .unwrap_or_else(|| PathBuf::from("last-media.bin")),
+        _ => PathBuf::from("last-media.bin"),
     }
 }
