@@ -632,6 +632,17 @@ pub async fn download_inbound_image(
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no CDN file id")))
 }
 
+/// The fields of the last /downloadbig reply, for the debug probe: "k=len ...".
+static LAST_REPLY: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+
+fn remember_reply(fields: &str) {
+    *LAST_REPLY.get_or_init(|| std::sync::Mutex::new(String::new())).lock().unwrap() = fields.to_string();
+}
+
+fn last_reply() -> String {
+    LAST_REPLY.get_or_init(|| std::sync::Mutex::new(String::new())).lock().unwrap().clone()
+}
+
 /// Same as `download_inbound_image`, but reports every step instead of failing:
 /// what the descriptor claimed, how many bytes came back, and what the
 /// decryption said. Used by the debug route.
@@ -645,10 +656,11 @@ pub async fn probe_inbound_image(client: &Client, content: &[u8]) -> Result<Stri
     let raw = trim_to_block(&raw);
     let head = hex::encode(&raw[..raw.len().min(16)]);
     let mut note = format!(
-        "fileid {} chars, claim {} bytes, got {} bytes, head {head}",
+        "fileid {} chars, claim {} bytes, got {} bytes, head {head}, reply [{}]",
         image.file_id.len(),
         claimed,
-        raw.len()
+        raw.len(),
+        last_reply()
     );
     match image.aes_key.as_deref().map(|k| hex::decode(k.trim())) {
         Some(Ok(key)) if key.len() == 16 => match crate::crypto::aes_128_ecb_decrypt(&key, &raw) {
@@ -711,7 +723,9 @@ async fn download_object(
                         .map(|(k, v)| format!("{k}={}", v.len()))
                         .collect();
                     fields.sort();
-                    eprintln!("downloadbig reply: {}", fields.join(" "));
+                    let joined = fields.join(" ");
+                    eprintln!("downloadbig reply: {joined}");
+                    remember_reply(&joined);
                     if let Some(data) = reply.get("filedata").or_else(|| reply.get("data")) {
                         if !data.is_empty() {
                             // The server states the object's size; use it instead
