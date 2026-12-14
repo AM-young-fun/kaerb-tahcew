@@ -637,8 +637,9 @@ pub enum MediaKind {
 
 impl Service {
     async fn run_sync(&self, account: Arc<Account>) {
-        let mut interval = Duration::from_secs(8);
+        let mut interval = Duration::from_secs(6);
         let mut first = true;
+        let mut hot_until = tokio::time::Instant::now();
         loop {
             if account.shutdown.load(Ordering::Relaxed) {
                 return;
@@ -654,9 +655,21 @@ impl Service {
                         );
                     }
                     first = false;
-                    // Reply latency is dominated by how late the poll notices the
-                    // message, so stay on 5 s right after news and 8 s when idle.
-                    interval = Duration::from_secs(if count > 0 { 5 } else { 8 });
+                    // The real clients hold a long link open and get pushed
+                    // (newsync command 121); we poll instead. A fixed 8 s poll
+                    // is 7.5 requests a minute forever - a pattern no desktop
+                    // client makes. Stay fast for a minute after a message,
+                    // then back off to ~25 s with jitter so the cadence is not
+                    // a fixed clock.
+                    let now_instant = tokio::time::Instant::now();
+                    if count > 0 {
+                        hot_until = now_instant + Duration::from_secs(90);
+                        interval = Duration::from_secs(4 + jitter_secs(2));
+                    } else if now_instant < hot_until {
+                        interval = Duration::from_secs(6 + jitter_secs(3));
+                    } else {
+                        interval = Duration::from_secs(22 + jitter_secs(10));
+                    }
                 }
                 Err(e) => {
                     let text = format!("{e:#}");
@@ -1181,4 +1194,16 @@ pub fn media_cache_path() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("last-media.bin")),
         _ => PathBuf::from("last-media.bin"),
     }
+}
+
+/// A small spread so polling never lands on a metronome beat.
+fn jitter_secs(span: u64) -> u64 {
+    if span == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos % (span + 1)
 }
