@@ -765,7 +765,13 @@ async fn download_object(
                     // length is has to come from the server, not from a guess.
                     let mut fields: Vec<String> = reply
                         .iter()
-                        .map(|(k, v)| format!("{k}={}", v.len()))
+                        .map(|(k, v)| {
+                            if v.len() <= 32 {
+                                format!("{k}={}", String::from_utf8_lossy(v).trim())
+                            } else {
+                                format!("{k}={} bytes", v.len())
+                            }
+                        })
                         .collect();
                     fields.sort();
                     let joined = fields.join(" ");
