@@ -52,6 +52,9 @@ pub struct MochiReport {
     pub sender_name: String,
     /// Why a picture could not be delivered, when one was attached to the message.
     pub image: Option<String>,
+    /// What was actually attached ("jpeg 182 KB"), so "the model says it is
+    /// unclear" can be checked against the bytes that were sent.
+    pub image_note: Option<String>,
 }
 
 /// A Mochi custom-channel bridge: Mochi signs requests to us, we sign messages
@@ -805,6 +808,7 @@ impl Service {
             // still says "[图片]" and the reason goes to the report.
             let mut images = Vec::new();
             let mut image_error: Option<String> = None;
+            let mut image_note: Option<String> = None;
             if message.message_type == 3 {
                 match &message.raw {
                     Some(raw) => {
@@ -815,6 +819,8 @@ impl Service {
                         .await
                         {
                             Ok(Ok((mime, bytes))) if bytes.len() <= 6 * 1024 * 1024 => {
+                                image_error = None;
+                                image_note = Some(format!("{mime} {} KB", bytes.len() / 1024));
                                 images.push(json!({
                                     "name": format!("wechat-{}.jpg", message.at),
                                     "mimeType": mime,
@@ -874,6 +880,7 @@ impl Service {
                 chat_name: body["chat"]["name"].as_str().unwrap_or("").to_string(),
                 sender_name: body["sender"]["name"].as_str().unwrap_or("").to_string(),
                 image: image_error,
+                image_note,
             });
         });
     }

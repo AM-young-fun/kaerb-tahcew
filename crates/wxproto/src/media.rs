@@ -612,12 +612,13 @@ pub async fn download_inbound_image(
         .ok_or_else(|| anyhow::anyhow!("no image descriptor in the message"))?;
     let mut last = None;
     let mut raw = None;
-    for url in [image.url.as_str(), image.mid_url.as_str()] {
+    for (kind, url) in [("big", image.url.as_str()), ("mid", image.mid_url.as_str())] {
         if url.is_empty() {
             continue;
         }
         match cdn_get(url, Duration::from_secs(30)).await {
             Ok(bytes) if !bytes.is_empty() => {
+                eprintln!("picture source: {kind}, {} bytes", bytes.len());
                 raw = Some(bytes);
                 break;
             }
