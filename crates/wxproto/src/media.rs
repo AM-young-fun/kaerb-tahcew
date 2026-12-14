@@ -736,6 +736,42 @@ async fn download_object(
     file_id: &str,
     length: usize,
 ) -> Result<Vec<u8>> {
+    // The descriptor's `length` is the size of the representation it describes,
+    // not necessarily what the CDN serves now (a substituted reply can be
+    // larger). Ask for a generous range and let the reply's totalsize say when
+    // to stop; a short first answer is re-asked with the real end.
+    let mut end = (length + 96).max(1_048_575);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let bytes = download_range(config, state, file_id, end, attempt).await?;
+        let total = last_totalsize();
+        match total {
+            Some(total) if bytes.len() < total && attempt < 3 => {
+                eprintln!("downloadbig: {} of {} bytes, asking again", bytes.len(), total);
+                end = total - 1;
+                continue;
+            }
+            _ => return Ok(bytes),
+        }
+    }
+}
+
+/// The totalsize the last reply declared, if any.
+fn last_totalsize() -> Option<usize> {
+    last_reply()
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("totalsize="))
+        .and_then(|v| v.parse().ok())
+}
+
+async fn download_range(
+    config: &CdnConfig,
+    state: &crate::client::AccountState,
+    file_id: &str,
+    rangeend: usize,
+    sequence: usize,
+) -> Result<Vec<u8>> {
     let mut fields = Fields::new();
     f(&mut fields, "acceptdupack", "1");
     f(&mut fields, "apptype", "0");
@@ -746,23 +782,19 @@ async fn download_object(
     f(&mut fields, "filetype", "2");
     f(&mut fields, "largesvideo", "0");
     f(&mut fields, "nettype", "1");
-    // `length` is the plaintext size, and the ciphertext is padded past it, so
-    // asking for exactly `length - 1` truncates the last block and decryption
-    // fails with "invalid CDN ciphertext".
-    f(&mut fields, "rangeend", (length + 96).max(1024).to_string());
+    f(&mut fields, "rangeend", rangeend.to_string());
     f(&mut fields, "rangestart", "0");
     f(&mut fields, "seq", "1");
     f(&mut fields, "ver", config.version.to_string());
     f(&mut fields, "weixinnum", config.uin.to_string());
     f(&mut fields, "wxchattype", "0");
     let body = pack_fields(&fields)?;
+    let _ = sequence;
     let mut last = None;
     for ip in &config.endpoints {
         for path in ["/downloadbig", "/download"] {
             match cdn_post(*ip, path, &body, 1, Duration::from_secs(30)).await {
                 Ok(reply) => {
-                    // Every reply field and its size: what the object's real
-                    // length is has to come from the server, not from a guess.
                     let mut fields: Vec<String> = reply
                         .iter()
                         .map(|(k, v)| {
@@ -779,18 +811,14 @@ async fn download_object(
                     remember_reply(&joined);
                     if let Some(data) = reply.get("filedata").or_else(|| reply.get("data")) {
                         if !data.is_empty() {
-                            // The server states the object's size; use it instead
-                            // of trimming by eye. totalsize is the ciphertext
-                            // length, rawfilesize the plaintext length.
                             let number = |key: &str| -> Option<usize> {
                                 reply
                                     .get(key)
                                     .and_then(|v| std::str::from_utf8(v).ok())
                                     .and_then(|v| v.trim().parse().ok())
                             };
-                            let cipher = number("totalsize")
-                                .or_else(|| number("rawfilesize").map(|n| (n + 15) / 16 * 16));
-                            let take = cipher.filter(|n| *n > 0 && *n <= data.len());
+                            let total = number("totalsize");
+                            let take = total.filter(|n| *n > 0 && *n <= data.len());
                             let data = match take {
                                 Some(n) => &data[..n],
                                 None => &data[..],
