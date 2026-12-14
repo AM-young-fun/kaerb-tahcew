@@ -223,6 +223,7 @@ fn router(ctx: Ctx) -> Router {
         // The media descriptor format is the one thing that cannot be guessed;
         // this shows exactly what WeChat sent.
         .route("/v1/debug/last-media", get(debug_last_media))
+        .route("/v1/debug/fetch-media", get(debug_fetch_media))
         .route("/v1/mochi", get(mochi_diag))
         .route("/v1/proxy", get(proxy_diag))
         .route("/v1/sessions/{id}/send/text", post(send_text))
@@ -1294,4 +1295,13 @@ async fn debug_last_media(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiErro
         "text": as_text.as_deref().map(|t| t.chars().take(1200).collect::<String>()),
         "base64": BASE64.encode(&raw),
     })))
+}
+
+/// `GET /v1/debug/fetch-media` (API key): download and decrypt the newest media
+/// message, reporting what came out.
+async fn debug_fetch_media(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    match ctx.service.probe_media().await {
+        Ok(detail) => Ok(Json(json!({ "ok": true, "detail": detail }))),
+        Err(e) => Ok(Json(json!({ "ok": false, "error": format!("{e:#}") }))),
+    }
 }

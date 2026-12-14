@@ -145,6 +145,21 @@ impl Service {
         self.mochi_last.lock().unwrap().clone()
     }
 
+    /// Runs the inbound picture path on the newest media message and reports
+    /// what came out, so the CDN round trip can be checked without a forward.
+    pub async fn probe_media(&self) -> Result<String> {
+        let (kind, raw) = self
+            .last_media()
+            .ok_or_else(|| anyhow!("no media message seen yet"))?;
+        let id = self
+            .db
+            .latest_bound_session()?
+            .ok_or_else(|| anyhow!("no bound session"))?;
+        let account = self.ensure_loaded(&id)?;
+        let (mime, bytes) = wxproto::media::download_inbound_image(&account.client, &raw).await?;
+        Ok(format!("type {kind}: {mime}, {} bytes", bytes.len()))
+    }
+
     pub fn last_media(&self) -> Option<(i32, Vec<u8>)> {
         self.last_media.lock().unwrap().clone()
     }

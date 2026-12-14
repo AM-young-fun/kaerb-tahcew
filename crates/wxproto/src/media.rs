@@ -505,14 +505,16 @@ fn upload_fields(
 // Inbound pictures
 // ---------------------------------------------------------------------------
 
-/// The `<img>` descriptor a received picture message carries.
+/// The `<img>` descriptor a received picture message carries. The URL fields are
+/// hex-encoded file ids, not HTTP URLs.
 #[derive(Clone, Debug, Default)]
 pub struct InboundImage {
-    pub url: String,
-    pub mid_url: String,
-    pub thumb_url: String,
+    pub file_id: String,
+    pub mid_id: String,
+    pub thumb_id: String,
     pub aes_key: Option<String>,
     pub length: Option<usize>,
+    pub md5: Option<String>,
 }
 
 /// Pulls the attribute value out of an XML blob (`name="value"`).
@@ -524,126 +526,115 @@ fn xml_attr(xml: &str, name: &str) -> Option<String> {
 }
 
 /// Reads the `<img>` descriptor from the content of a type-3 message. The
-/// payload is a few binary bytes followed by the XML, so it is searched rather
-/// than parsed.
+/// payload is a few binary bytes followed by the XML, so it is searched.
 pub fn parse_inbound_image(content: &[u8]) -> Option<InboundImage> {
     let text = String::from_utf8_lossy(content);
     let start = text.find("<img")?;
-    let image = &text[start..];
-    let url = xml_attr(image, "cdnbigimgurl").or_else(|| xml_attr(image, "cdnmidimgurl"))?;
-    if !url.starts_with("http") {
-        return None;
-    }
+    let image = &text[start..end_of_tag(image_end(&text, start))];
+    let file_id = xml_attr(image, "cdnbigimgurl")?;
     Some(InboundImage {
-        url,
-        mid_url: xml_attr(image, "cdnmidimgurl").unwrap_or_default(),
-        thumb_url: xml_attr(image, "cdnthumburl").unwrap_or_default(),
+        file_id,
+        mid_id: xml_attr(image, "cdnmidimgurl").unwrap_or_default(),
+        thumb_id: xml_attr(image, "cdnthumburl").unwrap_or_default(),
         aes_key: xml_attr(image, "aeskey").or_else(|| xml_attr(image, "cdnthumbaeskey")),
         length: xml_attr(image, "length").and_then(|v| v.parse().ok()),
+        md5: xml_attr(image, "md5"),
     })
 }
 
-/// GET on the CDN over plain HTTP, the shape a picture download uses.
-async fn cdn_get(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow::anyhow!("only plain-HTTP CDN URLs are handled"))?;
-    let (host_port, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
-        None => (host_port, 80),
-    };
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut stream = tokio::time::timeout(
-        timeout,
-        crate::proxy::connect(host, port),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("connect to {host} timed out"))??;
-    stream.set_nodelay(true).ok();
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nUser-Agent: MicroMessenger Client\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-    let mut raw = Vec::new();
-    let mut buf = vec![0u8; 65536];
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(left, stream.read(&mut buf)).await {
-            Err(_) => break,
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
-            Ok(Err(e)) => return Err(e.into()),
-        }
-        if raw.len() > 32 * 1024 * 1024 {
-            anyhow::bail!("CDN reply too large");
-        }
-    }
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow::anyhow!("CDN reply has no header terminator"))?;
-    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    ensure!(status == 200, "CDN answered HTTP {status}");
-    Ok(raw[split + 4..].to_vec())
+fn image_end(text: &str, start: usize) -> usize {
+    text[start..]
+        .find('>')
+        .map(|i| start + i)
+        .unwrap_or(text.len())
 }
 
-/// Downloads a received picture and returns it decrypted: the CDN object is the
-/// AES-128-ECB ciphertext of the file, keyed by the message's `aeskey`.
+fn end_of_tag(end: usize) -> usize {
+    end
+}
+
+/// Downloads a received picture: the CDN object is the AES-128-ECB ciphertext of
+/// the file, keyed by the message's `aeskey`.
 pub async fn download_inbound_image(
     client: &Client,
     content: &[u8],
 ) -> Result<(String, Vec<u8>)> {
-    let _ = client;
     let image = parse_inbound_image(content)
         .ok_or_else(|| anyhow::anyhow!("no image descriptor in the message"))?;
+    let config = cdn_config(client).await?;
+    let state = client.require_account()?;
     let mut last = None;
-    let mut raw = None;
-    for (kind, url) in [("big", image.url.as_str()), ("mid", image.mid_url.as_str())] {
-        if url.is_empty() {
+    for (kind, file_id) in [("big", &image.file_id), ("mid", &image.mid_id)] {
+        if file_id.is_empty() {
             continue;
         }
-        match cdn_get(url, Duration::from_secs(30)).await {
-            Ok(bytes) if !bytes.is_empty() => {
-                eprintln!("picture source: {kind}, {} bytes", bytes.len());
-                raw = Some(bytes);
-                break;
+        match download_object(&config, &state, file_id, image.length.unwrap_or(0)).await {
+            Ok(raw) if !raw.is_empty() => {
+                eprintln!("picture source: {kind}, {} bytes", raw.len());
+                let key = image
+                    .aes_key
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("picture message carries no aeskey"))?;
+                let key =
+                    hex::decode(key.trim()).map_err(|e| anyhow::anyhow!("bad aeskey: {e}"))?;
+                ensure!(key.len() == 16, "aeskey is {} bytes", key.len());
+                let plain = crate::crypto::aes_128_ecb_decrypt(&key, &raw)?;
+                let start = plain
+                    .windows(3)
+                    .position(|w| w == [0xFF, 0xD8, 0xFF])
+                    .or_else(|| plain.windows(4).position(|w| w == b"\x89PNG"))
+                    .unwrap_or(0);
+                return Ok((sniff_mime(&plain[start..]), plain[start..].to_vec()));
             }
             Ok(_) => last = Some(anyhow::anyhow!("CDN returned an empty object")),
             Err(e) => last = Some(e),
         }
     }
-    let raw = raw.ok_or_else(|| last.unwrap_or_else(|| anyhow::anyhow!("no CDN URL")))?;
-    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) || raw.starts_with(b"\x89PNG") || raw.starts_with(b"GIF8") {
-        return Ok((sniff_mime(&raw), raw));
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no CDN file id")))
+}
+
+/// `POST /downloadbig`: one range of an object, as the client fetches pictures.
+async fn download_object(
+    config: &CdnConfig,
+    state: &crate::client::AccountState,
+    file_id: &str,
+    length: usize,
+) -> Result<Vec<u8>> {
+    let mut fields = Fields::new();
+    f(&mut fields, "acceptdupack", "1");
+    f(&mut fields, "apptype", "0");
+    f(&mut fields, "authkey", config.auth_key.clone());
+    f(&mut fields, "clientversion", state.device.client_version.to_string());
+    f(&mut fields, "clientostype", state.device.device_type.as_bytes().to_vec());
+    f(&mut fields, "fileid", file_id.to_string());
+    f(&mut fields, "filetype", "2");
+    f(&mut fields, "largesvideo", "0");
+    f(&mut fields, "nettype", "1");
+    f(&mut fields, "rangeend", length.saturating_sub(1).to_string());
+    f(&mut fields, "rangestart", "0");
+    f(&mut fields, "seq", "1");
+    f(&mut fields, "ver", config.version.to_string());
+    f(&mut fields, "weixinnum", config.uin.to_string());
+    f(&mut fields, "wxchattype", "0");
+    let body = pack_fields(&fields)?;
+    let mut last = None;
+    for ip in &config.endpoints {
+        for path in ["/downloadbig", "/download"] {
+            match cdn_post(*ip, path, &body, 1, Duration::from_secs(30)).await {
+                Ok(reply) => {
+                    if let Some(data) = reply.get("filedata").or_else(|| reply.get("data")) {
+                        if !data.is_empty() {
+                            return Ok(data.clone());
+                        }
+                    }
+                    let keys: Vec<String> = reply.keys().cloned().collect();
+                    last = Some(anyhow::anyhow!("CDN reply has no filedata ({keys:?})"));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
     }
-    let key = image
-        .aes_key
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("picture message carries no aeskey"))?;
-    let key = hex::decode(key.trim()).map_err(|e| anyhow::anyhow!("bad aeskey: {e}"))?;
-    ensure!(key.len() == 16, "aeskey is {} bytes", key.len());
-    let plain = crate::crypto::aes_128_ecb_decrypt(&key, &raw)?;
-    // Some builds keep a short header in front of the JPEG.
-    let start = plain
-        .windows(3)
-        .position(|w| w == [0xFF, 0xD8, 0xFF])
-        .or_else(|| plain.windows(4).position(|w| w == b"\x89PNG"))
-        .unwrap_or(0);
-    Ok((sniff_mime(&plain[start..]), plain[start..].to_vec()))
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("all CDN endpoints failed")))
 }
 
 fn sniff_mime(bytes: &[u8]) -> String {
