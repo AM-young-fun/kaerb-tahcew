@@ -829,7 +829,11 @@ impl Service {
                 self.deliver(hook.clone(), event);
             }
             if let Some(mochi) = &self.mochi {
-                if !message.outgoing {
+                // Never hand the platform's own accounts to the bot: it will
+                // answer them, they never answer back, and the loop is endless.
+                let from_platform = crate::is_official_account(&message.from)
+                    || crate::is_official_account(&message.peer);
+                if !message.outgoing && !from_platform {
                     self.forward_to_mochi(mochi.clone(), &account.id, message, account.client.clone());
                 }
             }

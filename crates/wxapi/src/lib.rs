@@ -379,6 +379,32 @@ fn appmsg_text(message: &wxproto::wire::AddMessage) -> String {
     }
 }
 
+/// The platform's own accounts (WeChat Team, file transfer, official notices).
+/// A bot answering them is pure noise - they never reply - and one of them spent
+/// an afternoon in a loop with Mochi.
+pub fn is_official_account(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "weixin"
+            | "wechat"
+            | "filehelper"
+            | "fmessage"
+            | "medianote"
+            | "newsapp"
+            | "floatbottle"
+            | "tmessage"
+            | "qqmail"
+            | "qqsync"
+            | "weixinremotelogin"
+            | "officialaccounts"
+            | "notifymessage"
+            | "notification_messages"
+    ) || lower.starts_with("brandservicesessionholder")
+        || lower.starts_with("brandsessionholder")
+        || lower.starts_with("opencustomerservicemsg")
+}
+
 fn describe(message: &wxproto::wire::AddMessage) -> String {
     match message.message_type {
         1 => message.content_text.clone().unwrap_or_default(),
