@@ -1151,6 +1151,7 @@ async fn mochi_diag(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
             "outcome": r.outcome,
             "chat_name": r.chat_name,
             "sender_name": r.sender_name,
+            "image": r.image,
         })
     });
     Ok(Json(json!({

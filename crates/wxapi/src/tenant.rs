@@ -14,6 +14,8 @@
 use crate::db::Db;
 use crate::fetch;
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,6 +50,8 @@ pub struct MochiReport {
     /// can be checked against what we sent.
     pub chat_name: String,
     pub sender_name: String,
+    /// Why a picture could not be delivered, when one was attached to the message.
+    pub image: Option<String>,
 }
 
 /// A Mochi custom-channel bridge: Mochi signs requests to us, we sign messages
@@ -758,7 +762,7 @@ impl Service {
             }
             if let Some(mochi) = &self.mochi {
                 if !message.outgoing {
-                    self.forward_to_mochi(mochi.clone(), &account.id, message);
+                    self.forward_to_mochi(mochi.clone(), &account.id, message, account.client.clone());
                 }
             }
         }
@@ -766,7 +770,13 @@ impl Service {
     }
 
     /// WeChat -> Mochi: one signed envelope per incoming message.
-    fn forward_to_mochi(&self, mochi: Mochi, session: &str, message: &StoredMessage) {
+    fn forward_to_mochi(
+        &self,
+        mochi: Mochi,
+        session: &str,
+        message: &StoredMessage,
+        wx: wxproto::client::Client,
+    ) {
         let Some(callback) = mochi
             .callback
             .clone()
@@ -776,6 +786,7 @@ impl Service {
         };
         let client = self.http.clone();
         let db = self.db.clone();
+        let wx = wx;
         let session = session.to_string();
         let message = message.clone();
         let report = self.mochi_last.clone();
@@ -789,6 +800,37 @@ impl Service {
                     .unwrap_or_else(|| who.to_string())
             };
             let is_group = message.peer.ends_with("@chatroom");
+            // A picture has to be fetched and decrypted before the model can see
+            // it; the descriptor travels in `raw`. Failure is not fatal: the text
+            // still says "[图片]" and the reason goes to the report.
+            let mut images = Vec::new();
+            let mut image_error: Option<String> = None;
+            if message.message_type == 3 {
+                match &message.raw {
+                    Some(raw) => {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(25),
+                            wxproto::media::download_inbound_image(&wx, raw),
+                        )
+                        .await
+                        {
+                            Ok(Ok((mime, bytes))) if bytes.len() <= 6 * 1024 * 1024 => {
+                                images.push(json!({
+                                    "name": format!("wechat-{}.jpg", message.at),
+                                    "mimeType": mime,
+                                    "data": BASE64.encode(&bytes),
+                                }));
+                            }
+                            Ok(Ok((_, bytes))) => {
+                                image_error = Some(format!("picture is {} bytes", bytes.len()))
+                            }
+                            Ok(Err(e)) => image_error = Some(format!("{e:#}")),
+                            Err(_) => image_error = Some("download timed out".into()),
+                        }
+                    }
+                    None => image_error = Some("no descriptor on the message".into()),
+                }
+            }
             let body = json!({
                 "type": "message",
                 "id": mochi_message_id(&message),
@@ -799,6 +841,7 @@ impl Service {
                 },
                 "sender": { "id": message.from, "name": name_of(&message.from) },
                 "text": message.text,
+                "images": images,
                 "mentionsBot": !is_group || message.text.contains('@'),
                 "addressesOthers": false,
                 "timestamp": i64::from(message.at) * 1000,
@@ -830,6 +873,7 @@ impl Service {
                 outcome,
                 chat_name: body["chat"]["name"].as_str().unwrap_or("").to_string(),
                 sender_name: body["sender"]["name"].as_str().unwrap_or("").to_string(),
+                image: image_error,
             });
         });
     }
@@ -1040,6 +1084,7 @@ mod tests {
             message_type: 1,
             text: "在吗".into(),
             at: 1796975639,
+            raw: None,
         };
         let event = message_event("sess-1", "wxid_me", &message);
         service.deliver(service.webhook.clone().unwrap(), event.clone());

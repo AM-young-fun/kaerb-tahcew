@@ -594,6 +594,7 @@ fn read_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
         message_type: row.get::<_, i64>(3)? as i32,
         text: row.get(4)?,
         at: row.get::<_, i64>(5)? as u32,
+        raw: None,
     })
 }
 
@@ -648,6 +649,7 @@ mod tests {
             message_type: 1,
             text: "hi".into(),
             at: 42,
+            raw: None,
         };
         assert_eq!(db.insert_messages("s1", std::slice::from_ref(&message)).unwrap(), 1);
         // The same message from another sync page must not double up.

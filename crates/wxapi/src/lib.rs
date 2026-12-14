@@ -326,6 +326,10 @@ pub fn stored_message(
         message_type: message.message_type,
         text: describe(message),
         at: message.created_at,
+        raw: match message.message_type {
+            3 | 47 => Some(message.content.clone()),
+            _ => None,
+        },
     })
 }
 
