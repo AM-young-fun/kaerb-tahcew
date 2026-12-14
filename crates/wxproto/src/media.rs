@@ -594,8 +594,30 @@ pub async fn download_inbound_image(
                 let key =
                     hex::decode(key.trim()).map_err(|e| anyhow::anyhow!("bad aeskey: {e}"))?;
                 ensure!(key.len() == 16, "aeskey is {} bytes", key.len());
-                let raw = trim_to_block(&raw);
-                let plain = crate::crypto::aes_128_ecb_decrypt(&key, &raw)?;
+                // The reply can carry the padded object plus a little trailing
+                // data: the descriptor's length gives the exact ciphertext size
+                // (plaintext rounded up to the block), so try that before the
+                // whole reply.
+                let padded = (image.length.unwrap_or(0) + 15) / 16 * 16;
+                let mut candidates = Vec::new();
+                if padded > 0 && padded < raw.len() {
+                    candidates.push(raw[..padded].to_vec());
+                }
+                candidates.push(trim_to_block(&raw));
+                let mut plain = None;
+                let mut failure = None;
+                for candidate in &candidates {
+                    match crate::crypto::aes_128_ecb_decrypt(&key, candidate) {
+                        Ok(decrypted) => {
+                            plain = Some(decrypted);
+                            break;
+                        }
+                        Err(e) => failure = Some(e),
+                    }
+                }
+                let plain = plain.ok_or_else(|| {
+                    failure.unwrap_or_else(|| anyhow::anyhow!("cannot decrypt the picture"))
+                })?;
                 let start = plain
                     .windows(3)
                     .position(|w| w == [0xFF, 0xD8, 0xFF])
