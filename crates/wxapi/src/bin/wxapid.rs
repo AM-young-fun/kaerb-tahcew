@@ -1314,7 +1314,21 @@ async fn debug_last_media(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiErro
 
 /// `GET /v1/debug/fetch-media` (API key): download and decrypt the newest media
 /// message, reporting what came out.
-async fn debug_fetch_media(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+async fn debug_fetch_media(
+    State(ctx): State<Ctx>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    if query.get("raw").map(|v| v == "1").unwrap_or(false) {
+        return match ctx.service.probe_media_raw().await {
+            Ok((bytes, reply)) => Ok(Json(json!({
+                "ok": true,
+                "bytes": bytes.len(),
+                "reply": reply,
+                "base64": BASE64.encode(&bytes),
+            }))),
+            Err(e) => Ok(Json(json!({ "ok": false, "error": format!("{e:#}") }))),
+        };
+    }
     match ctx.service.probe_media().await {
         Ok(detail) => Ok(Json(json!({ "ok": true, "detail": detail }))),
         Err(e) => Ok(Json(json!({ "ok": false, "error": format!("{e:#}") }))),

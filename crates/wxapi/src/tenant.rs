@@ -160,6 +160,19 @@ impl Service {
         Ok(format!("type {kind}: {detail}"))
     }
 
+    /// The raw downloaded object for the newest media message.
+    pub async fn probe_media_raw(&self) -> Result<(Vec<u8>, String)> {
+        let (_, raw) = self
+            .last_media()
+            .ok_or_else(|| anyhow!("no media message seen yet"))?;
+        let id = self
+            .db
+            .latest_bound_session()?
+            .ok_or_else(|| anyhow!("no bound session"))?;
+        let account = self.ensure_loaded(&id)?;
+        wxproto::media::download_inbound_raw(&account.client, &raw).await
+    }
+
     pub fn last_media(&self) -> Option<(i32, Vec<u8>)> {
         if let Some(media) = self.last_media.lock().unwrap().clone() {
             return Some(media);

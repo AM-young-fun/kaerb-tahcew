@@ -612,6 +612,14 @@ pub async fn download_inbound_image(
                     candidates.push(raw[..padded].to_vec());
                 }
                 candidates.push(trim_to_block(&raw));
+                // A reply we cannot decrypt may still carry the object behind a
+                // few leading bytes; slide the start over one block's worth.
+                for offset in (16..raw.len().min(256)).step_by(16) {
+                    let rest = trim_to_block(&raw[offset..]);
+                    if !rest.is_empty() {
+                        candidates.push(rest);
+                    }
+                }
                 // The CDN sometimes answers with a transformed representation
                 // (istrans/rsppicformat); it may be plain bytes or use the
                 // thumbnail's key, so try every combination before failing.
@@ -632,9 +640,15 @@ pub async fn download_inbound_image(
                         }
                     }
                 }
-                let plain = plain.ok_or_else(|| {
-                    failure.unwrap_or_else(|| anyhow::anyhow!("cannot decrypt the picture"))
-                })?;
+                let Some(plain) = plain else {
+                    // The big copy came back unusable; the mid copy is still a real
+                    // picture, so keep going instead of failing the whole message.
+                    last = Some(anyhow::anyhow!(
+                        "cannot decrypt the {kind} picture: {}",
+                        failure.map(|e| format!("{e:#}")).unwrap_or_default()
+                    ));
+                    continue;
+                };
                 let start = plain
                     .windows(3)
                     .position(|w| w == [0xFF, 0xD8, 0xFF])
@@ -699,6 +713,20 @@ pub async fn probe_inbound_image(client: &Client, content: &[u8]) -> Result<Stri
         _ => note.push_str("; no aeskey"),
     }
     Ok(note)
+}
+
+/// The raw object behind the newest picture message, undecoded: for working out
+/// a representation locally instead of one deploy per guess.
+pub async fn download_inbound_raw(
+    client: &Client,
+    content: &[u8],
+) -> Result<(Vec<u8>, String)> {
+    let image = parse_inbound_image(content)
+        .ok_or_else(|| anyhow::anyhow!("no image descriptor in the message"))?;
+    let config = cdn_config(client).await?;
+    let state = client.require_account()?;
+    let raw = download_object(&config, &state, &image.file_id, image.length.unwrap_or(0)).await?;
+    Ok((raw, last_reply()))
 }
 
 /// `POST /downloadbig`: one range of an object, as the client fetches pictures.
