@@ -704,9 +704,33 @@ async fn download_object(
         for path in ["/downloadbig", "/download"] {
             match cdn_post(*ip, path, &body, 1, Duration::from_secs(30)).await {
                 Ok(reply) => {
+                    // Every reply field and its size: what the object's real
+                    // length is has to come from the server, not from a guess.
+                    let mut fields: Vec<String> = reply
+                        .iter()
+                        .map(|(k, v)| format!("{k}={}", v.len()))
+                        .collect();
+                    fields.sort();
+                    eprintln!("downloadbig reply: {}", fields.join(" "));
                     if let Some(data) = reply.get("filedata").or_else(|| reply.get("data")) {
                         if !data.is_empty() {
-                            return Ok(data.clone());
+                            // The server states the object's size; use it instead
+                            // of trimming by eye. totalsize is the ciphertext
+                            // length, rawfilesize the plaintext length.
+                            let number = |key: &str| -> Option<usize> {
+                                reply
+                                    .get(key)
+                                    .and_then(|v| std::str::from_utf8(v).ok())
+                                    .and_then(|v| v.trim().parse().ok())
+                            };
+                            let cipher = number("totalsize")
+                                .or_else(|| number("rawfilesize").map(|n| (n + 15) / 16 * 16));
+                            let take = cipher.filter(|n| *n > 0 && *n <= data.len());
+                            let data = match take {
+                                Some(n) => &data[..n],
+                                None => &data[..],
+                            };
+                            return Ok(data.to_vec());
                         }
                     }
                     let keys: Vec<String> = reply.keys().cloned().collect();
