@@ -327,7 +327,9 @@ pub fn stored_message(
         text: describe(message),
         at: message.created_at,
         raw: match message.message_type {
-            3 | 47 => Some(message.content.clone()),
+            // 49 as well: a quote-reply is appmsg XML and its refermsg is the
+            // only place that says what kind of message was quoted.
+            3 | 47 | 49 => Some(message.content.clone()),
             _ => None,
         },
     })

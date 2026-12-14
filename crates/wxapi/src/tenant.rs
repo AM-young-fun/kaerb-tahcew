@@ -731,7 +731,7 @@ impl Service {
             .collect();
         if let Some(media) = stored
             .iter()
-            .filter(|m| matches!(m.message_type, 3 | 47) && m.raw.is_some())
+            .filter(|m| matches!(m.message_type, 3 | 47 | 49) && m.raw.is_some())
             .next_back()
         {
             let content = media.raw.clone().unwrap_or_default();
