@@ -220,6 +220,9 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/sessions/{id}/messages", get(messages))
         .route("/v1/sessions/{id}/sync", post(sync_now))
         .route("/v1/sessions/{id}/renew", post(renew_session))
+        // The media descriptor format is the one thing that cannot be guessed;
+        // this shows exactly what WeChat sent.
+        .route("/v1/debug/last-media", get(debug_last_media))
         .route("/v1/mochi", get(mochi_diag))
         .route("/v1/proxy", get(proxy_diag))
         .route("/v1/sessions/{id}/send/text", post(send_text))
@@ -1275,4 +1278,20 @@ async fn renew_session(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(ctx.service.renew(&id).await?))
+}
+
+/// `GET /v1/debug/last-media` (API key): the raw content of the newest picture
+/// or sticker message, plus a printable form.
+async fn debug_last_media(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    let Some((kind, raw)) = ctx.service.last_media() else {
+        return Ok(Json(json!({ "media": null })));
+    };
+    let as_text = String::from_utf8(raw.clone()).ok();
+    Ok(Json(json!({
+        "message_type": kind,
+        "len": raw.len(),
+        "utf8": as_text.is_some(),
+        "text": as_text.as_deref().map(|t| t.chars().take(1200).collect::<String>()),
+        "base64": BASE64.encode(&raw),
+    })))
 }

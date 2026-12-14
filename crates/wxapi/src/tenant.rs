@@ -93,6 +93,9 @@ pub struct Service {
     mochi_last: Arc<Mutex<Option<MochiReport>>>,
     /// Newest first, so the picture report survives the text that follows it.
     mochi_history: Arc<Mutex<std::collections::VecDeque<MochiReport>>>,
+    /// Raw content of the most recent media message, for the `debug/last-media`
+    /// route: the descriptor format is the one thing that cannot be guessed.
+    last_media: Arc<Mutex<Option<(i32, Vec<u8>)>>>,
     http: reqwest::Client,
     accounts: Arc<Mutex<HashMap<String, Arc<Account>>>>,
 }
@@ -120,6 +123,7 @@ impl Service {
             mochi,
             mochi_last: Arc::new(Mutex::new(None)),
             mochi_history: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            last_media: Arc::new(Mutex::new(None)),
             http: {
                 let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
                 if let Some(url) = crate::proxy_url() {
@@ -139,6 +143,10 @@ impl Service {
 
     pub fn mochi_last(&self) -> Option<MochiReport> {
         self.mochi_last.lock().unwrap().clone()
+    }
+
+    pub fn last_media(&self) -> Option<(i32, Vec<u8>)> {
+        self.last_media.lock().unwrap().clone()
     }
 
     pub fn mochi_history(&self) -> Vec<MochiReport> {
@@ -673,6 +681,14 @@ impl Service {
             .iter()
             .filter_map(|message| crate::stored_message(message, &own))
             .collect();
+        if let Some(media) = stored
+            .iter()
+            .filter(|m| matches!(m.message_type, 3 | 47) && m.raw.is_some())
+            .next_back()
+        {
+            *self.last_media.lock().unwrap() =
+                Some((media.message_type, media.raw.clone().unwrap_or_default()));
+        }
         let inserted = self.db.insert_messages(&account.id, &stored)?;
         // Names for people the address book does not know yet (group members
         // mostly): look a couple up per sync so the bridge can say who spoke.
