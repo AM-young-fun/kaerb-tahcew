@@ -545,7 +545,9 @@ pub fn parse_inbound_image(content: &[u8]) -> Option<InboundImage> {
     let text = String::from_utf8_lossy(content);
     let start = text.find("<img")?;
     let image = &text[start..end_of_tag(image_end(&text, start))];
-    let file_id = xml_attr(image, "cdnbigimgurl")?;
+    // Some senders only upload the mid-size copy; that is still a real picture.
+    let file_id = xml_attr(image, "cdnbigimgurl")
+        .or_else(|| xml_attr(image, "cdnmidimgurl"))?;
     Some(InboundImage {
         file_id,
         mid_id: xml_attr(image, "cdnmidimgurl").unwrap_or_default(),
