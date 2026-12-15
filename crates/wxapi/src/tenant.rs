@@ -973,12 +973,24 @@ impl Service {
             if message.message_type == 49 && images.is_empty() {
                 if let Some(content) = message.raw.as_deref().and_then(crate::quoted_content) {
                     if content.contains("<img") {
-                        if let Ok(Ok((mime, bytes))) = tokio::time::timeout(
+                        let fetched = match tokio::time::timeout(
                             std::time::Duration::from_secs(90),
                             cached_image(media_cache.clone(), &wx, content.as_bytes()),
                         )
                         .await
                         {
+                            Ok(Ok(v)) => Some(v),
+                            Ok(Err(e)) => {
+                                eprintln!("quoted picture failed: {e:#}");
+                                image_error.get_or_insert(format!("quoted picture: {e:#}"));
+                                None
+                            }
+                            Err(_) => {
+                                image_error.get_or_insert("quoted picture timed out".into());
+                                None
+                            }
+                        };
+                        if let Some((mime, bytes)) = fetched {
                             if bytes.len() <= 6 * 1024 * 1024 {
                                 images.push(json!({
                                     "name": format!("wechat-quoted-{}.jpg", message.at),
@@ -993,6 +1005,19 @@ impl Service {
                     }
                 }
             }
+            // Mochi has a structured quote field; send it instead of burying the
+            // same thing in the text, so the model sees who is being answered.
+            let quote = if message.message_type == 49 {
+                message.raw.as_deref().and_then(crate::quoted_info)
+            } else {
+                None
+            };
+            let mut text = message.text.clone();
+            if quote.is_some() {
+                if let Some((_, rest)) = text.split_once('\n') {
+                    text = rest.to_string();
+                }
+            }
             let body = json!({
                 "type": "message",
                 "id": mochi_message_id(&message),
@@ -1002,7 +1027,12 @@ impl Service {
                     "name": name_of(&message.peer),
                 },
                 "sender": { "id": message.from, "name": name_of(&message.from) },
-                "text": message.text,
+                "text": text,
+                "quote": quote.map(|(who, quoted)| json!({
+                    "senderName": who,
+                    "text": quoted,
+                    "isSelf": false,
+                })),
                 "images": images,
                 "video": videos,
                 "mentionsBot": !is_group || message.text.contains('@'),

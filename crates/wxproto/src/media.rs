@@ -533,7 +533,14 @@ fn xml_attr(xml: &str, name: &str) -> Option<String> {
         if boundary {
             let start = at + needle.len();
             let end = xml[start..].find('"')? + start;
-            return Some(xml[start..end].to_string());
+            let value = &xml[start..end];
+            if value.is_empty() {
+                // cdnbigimgurl="" happens when only the mid copy exists: an empty
+                // attribute must not shadow the fallback.
+                from = at + 1;
+                continue;
+            }
+            return Some(value.to_string());
         }
         from = at + 1;
     }

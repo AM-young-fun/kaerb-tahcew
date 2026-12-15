@@ -413,6 +413,18 @@ pub fn quoted_content(raw: &[u8]) -> Option<String> {
     tag_text(&inner[..end], "content")
 }
 
+/// Who and what a quote-reply refers to, for the channel's structured `quote`.
+pub fn quoted_info(raw: &[u8]) -> Option<(String, String)> {
+    let xml = String::from_utf8_lossy(raw);
+    let start = xml.find("<refermsg>")?;
+    let inner = &xml[start..];
+    let end = inner.find("</refermsg>").unwrap_or(inner.len());
+    let quoted = &inner[..end];
+    let who = tag_text(quoted, "displayname").unwrap_or_default();
+    let content = tag_text(quoted, "content").unwrap_or_default();
+    Some((who, quoted_label(&content)))
+}
+
 /// The platform's own accounts (WeChat Team, file transfer, official notices).
 /// A bot answering them is pure noise - they never reply - and one of them spent
 /// an afternoon in a loop with Mochi.
