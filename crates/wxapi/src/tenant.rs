@@ -93,7 +93,9 @@ pub struct Service {
     mochi_last: Arc<Mutex<Option<MochiReport>>>,
     /// Newest first, so the picture report survives the text that follows it.
     mochi_history: Arc<Mutex<std::collections::VecDeque<MochiReport>>>,
-    /// Raw content of the most recent media message, for the `debug/last-media`
+    /// Decoded media, keyed by the descriptor's md5 (or file id): the same
+    /// picture quoted five times is downloaded once.
+    media_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     /// route: the descriptor format is the one thing that cannot be guessed.
     last_media: Arc<Mutex<Option<(i32, Vec<u8>)>>>,
     http: reqwest::Client,
@@ -124,6 +126,7 @@ impl Service {
             mochi_last: Arc::new(Mutex::new(None)),
             mochi_history: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             last_media: Arc::new(Mutex::new(None)),
+            media_cache: Arc::new(Mutex::new(HashMap::new())),
             http: {
                 let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
                 if let Some(url) = crate::proxy_url() {
@@ -876,6 +879,7 @@ impl Service {
         let message = message.clone();
         let report = self.mochi_last.clone();
         let history = self.mochi_history.clone();
+        let media_cache = self.media_cache.clone();
         tokio::spawn(async move {
             let contacts = db.contacts(&session).unwrap_or_default();
             let name_of = |who: &str| {
@@ -941,7 +945,7 @@ impl Service {
                             // getcdndns plus the download both cross the
                             // residential gateway; 25 s was not enough.
                             std::time::Duration::from_secs(90),
-                            wxproto::media::download_inbound_image(&wx, raw),
+                            cached_image(media_cache.clone(), &wx, raw),
                         )
                         .await
                         {
@@ -962,6 +966,31 @@ impl Service {
                         }
                     }
                     None => image_error = Some("no descriptor on the message".into()),
+                }
+            }
+            // A quote of a picture carries the picture's own descriptor; the
+            // model should get the picture, not just the word "[图片]".
+            if message.message_type == 49 && images.is_empty() {
+                if let Some(content) = message.raw.as_deref().and_then(crate::quoted_content) {
+                    if content.contains("<img") {
+                        if let Ok(Ok((mime, bytes))) = tokio::time::timeout(
+                            std::time::Duration::from_secs(90),
+                            cached_image(media_cache.clone(), &wx, content.as_bytes()),
+                        )
+                        .await
+                        {
+                            if bytes.len() <= 6 * 1024 * 1024 {
+                                images.push(json!({
+                                    "name": format!("wechat-quoted-{}.jpg", message.at),
+                                    "mimeType": mime,
+                                    "data": BASE64.encode(&bytes),
+                                }));
+                                if image_error.is_none() {
+                                    image_note = Some(format!("quoted {mime} {} KB", bytes.len() / 1024));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let body = json!({
@@ -1266,4 +1295,41 @@ fn jitter_secs(span: u64) -> u64 {
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
     nanos % (span + 1)
+}
+
+fn mime_of(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg".into()
+    } else if bytes.starts_with(b"\x89PNG") {
+        "image/png".into()
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif".into()
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
+/// Cached inbound picture download, keyed by the descriptor's md5 (or file id).
+async fn cached_image(
+    cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    wx: &wxproto::client::Client,
+    content: &[u8],
+) -> Result<(String, Vec<u8>)> {
+    let descriptor = wxproto::media::parse_inbound_image(content)
+        .ok_or_else(|| anyhow!("no image descriptor in the message"))?;
+    let key = descriptor
+        .md5
+        .clone()
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| descriptor.file_id.clone());
+    if let Some(bytes) = cache.lock().unwrap().get(&key).cloned() {
+        return Ok((mime_of(&bytes), bytes));
+    }
+    let (mime, bytes) = wxproto::media::download_inbound_image(wx, content).await?;
+    let mut guard = cache.lock().unwrap();
+    if guard.len() > 64 || guard.values().map(|v| v.len()).sum::<usize>() > 64 * 1024 * 1024 {
+        guard.clear();
+    }
+    guard.insert(key, bytes.clone());
+    Ok((mime, bytes))
 }

@@ -366,7 +366,8 @@ fn appmsg_text(message: &wxproto::wire::AddMessage) -> String {
         let quoted = &inner[..end];
         let who = tag_text(quoted, "displayname").unwrap_or_default();
         let content = tag_text(quoted, "content").unwrap_or_default();
-        let quoted = if content.is_empty() { "[非文字内容]" } else { &content };
+        let label = quoted_label(&content);
+        let quoted = label.as_str();
         if body.is_empty() {
             return format!("[引用 {}: {}]", who, quoted);
         }
@@ -379,6 +380,37 @@ fn appmsg_text(message: &wxproto::wire::AddMessage) -> String {
         (true, false) => des,
         (true, true) => "[链接/文件]".into(),
     }
+}
+
+/// What a quoted message was, in words a model can use: the raw descriptor of a
+/// quoted picture is not something to paste into a prompt.
+fn quoted_label(content: &str) -> String {
+    if content.is_empty() {
+        return "[非文字内容]".into();
+    }
+    if content.contains("<img") {
+        return "[图片]".into();
+    }
+    if content.contains("<videomsg") {
+        return "[视频]".into();
+    }
+    if content.contains("<voicemsg") {
+        return "[语音]".into();
+    }
+    if content.contains("<emoji") {
+        return "[表情]".into();
+    }
+    content.chars().take(200).collect()
+}
+
+/// The quoted message's content (the unescaped descriptor for a picture), read
+/// from an appmsg's raw bytes.
+pub fn quoted_content(raw: &[u8]) -> Option<String> {
+    let xml = String::from_utf8_lossy(raw);
+    let start = xml.find("<refermsg>")?;
+    let inner = &xml[start..];
+    let end = inner.find("</refermsg>").unwrap_or(inner.len());
+    tag_text(&inner[..end], "content")
 }
 
 /// The platform's own accounts (WeChat Team, file transfer, official notices).
